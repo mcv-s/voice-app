@@ -4,6 +4,10 @@ DerivedData/
 *.xcuserstate
 xcuserdata/
 Frameworks/*.xcframework/
+Frameworks/MacRuntime/
 *.bin
 
-VoiceApp/Models/*.onnx
+iScribr/Models/*.onnx
+
+# Local review contacts and prior submission records
+Release/

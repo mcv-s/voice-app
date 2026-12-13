@@ -16,17 +16,17 @@ struct RecordingLiveActivity: Widget {
             HStack(spacing: 16) {
                 Image(systemName: context.state.symbol).font(.title2).foregroundColor(mint).frame(width: 40)
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("Murmur").font(.headline)
+                    Text("iScribr").font(.headline)
                     Text(context.state.phase + (context.state.muted && context.state.phase == "Paused" ? " · Mic muted" : "")).font(.subheadline).foregroundColor(mint)
                 }
                 Spacer()
                 ActivityTimer(state: context.state).font(.title2.monospacedDigit()).frame(minWidth: 65, alignment: .trailing)
                 Image(systemName: "chevron.right").font(.caption).foregroundColor(mint)
             }.padding(18).activityBackgroundTint(background).activitySystemActionForegroundColor(mint)
-                .widgetURL(URL(string: "voiceapp://record"))
+                .widgetURL(URL(string: "iscribr://record"))
         } dynamicIsland: { context in
             DynamicIsland {
-                DynamicIslandExpandedRegion(.leading) { Label("Murmur", systemImage: context.state.symbol).foregroundColor(mint) }
+                DynamicIslandExpandedRegion(.leading) { Label("iScribr", systemImage: context.state.symbol).foregroundColor(mint) }
                 DynamicIslandExpandedRegion(.trailing) { ActivityTimer(state: context.state).monospacedDigit().foregroundColor(mint) }
                 DynamicIslandExpandedRegion(.bottom) {
                     HStack { Text(context.state.phase); Spacer(); Label("Open recording", systemImage: "arrow.up.right") }.font(.caption).padding(.top, 4)
@@ -37,7 +37,7 @@ struct RecordingLiveActivity: Widget {
                 ActivityTimer(state: context.state).monospacedDigit().foregroundColor(mint).frame(width: 56)
             } minimal: {
                 Image(systemName: context.state.symbol).foregroundColor(mint)
-            }.widgetURL(URL(string: "voiceapp://record")).keylineTint(mint)
+            }.widgetURL(URL(string: "iscribr://record")).keylineTint(mint)
         }
     }
 }

@@ -5,7 +5,7 @@ Never bundles these downloads into the app.
 """
 import base64, concurrent.futures, hashlib, json, pathlib, sys, time, urllib.request
 ROOT=pathlib.Path(__file__).resolve().parent.parent
-catalog=json.loads((ROOT/'VoiceApp/ModelCatalog.json').read_text());wanted=set(sys.argv[1:])
+catalog=json.loads((ROOT/'iScribr/ModelCatalog.json').read_text());wanted=set(sys.argv[1:])
 models=[m for m in catalog if '--all' in wanted or m['id'] in wanted]
 root=ROOT/'build/model-cache';root.mkdir(exist_ok=True)
 crc_table=[]

@@ -39,9 +39,9 @@ let bitmap = CGContext(data: nil, width: 1024, height: 1024, bitsPerComponent: 8
     space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
 draw(bitmap, background: true)
 let png = NSBitmapImageRep(cgImage: bitmap.makeImage()!).representation(using: .png, properties: [:])!
-try png.write(to: root.appendingPathComponent("VoiceApp/Assets.xcassets/AppIcon.appiconset/AppIcon.png"))
+try png.write(to: root.appendingPathComponent("iScribr/Assets.xcassets/AppIcon.appiconset/AppIcon.png"))
 var box = CGRect(x: 0, y: 0, width: 1024, height: 1024)
-let pdf = CGContext(root.appendingPathComponent("VoiceApp/Assets.xcassets/MurmurMark.imageset/MurmurMark.pdf") as CFURL, mediaBox: &box, nil)!
+let pdf = CGContext(root.appendingPathComponent("iScribr/Assets.xcassets/iScribrMark.imageset/iScribrMark.pdf") as CFURL, mediaBox: &box, nil)!
 pdf.beginPDFPage(nil)
 draw(pdf, background: false)
 pdf.endPDFPage()

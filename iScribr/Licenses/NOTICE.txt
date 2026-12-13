@@ -1,0 +1,9 @@
+iScribr uses sherpa-onnx (Apache 2.0), ONNX Runtime (MIT), Moonshine (MIT for the integrated English and streaming models), whisper.cpp (MIT), llama.cpp (MIT), and portions of FluidAudio (Apache 2.0). The corresponding license texts are bundled and available in Settings → Privacy & licenses.
+
+Runtime: https://github.com/k2-fsa/sherpa-onnx (v2.0.1)
+Inference runtime: https://github.com/microsoft/onnxruntime (1.28.2)
+Model: sherpa-onnx-streaming-zipformer-en-2023-06-26-mobile
+Original model: https://huggingface.co/Zengwei/icefall-asr-librispeech-streaming-zipformer-2023-05-17
+Model training: https://github.com/k2-fsa/icefall/pull/1058
+
+The legacy Zipformer model archive's README declares Apache 2.0. No speech or language-model weights are bundled in this release. Optional downloads have model-specific sources and licenses listed in Settings → Models and ModelCatalog.json. See MODEL-LICENSE.md and accompanying license texts for the legacy model attribution.

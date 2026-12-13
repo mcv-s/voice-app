@@ -10,4 +10,4 @@ unzip -q "$archive" -d "$extract"
 mkdir -p Frameworks
 rm -rf Frameworks/whisper.xcframework
 mv "$extract/build-apple/whisper.xcframework" Frameworks/
-echo 'Whisper ready. Open VoiceApp.xcodeproj.'
+echo 'Whisper ready. Open iScribr.xcodeproj.'

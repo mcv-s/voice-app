@@ -39,6 +39,7 @@ specs=[
 ('fastConformerCTC','FastConformer CTC','nemoCTC','csukuangfj/sherpa-onnx-nemo-streaming-fast-conformer-ctc-en-80ms-int8',{'model':'model.int8.onnx','tokens':'tokens.txt'},True,'English streaming, INT8. Compare accuracy with the transducer version.',80),
 ('fastConformer','FastConformer Transducer','transducer','csukuangfj/sherpa-onnx-nemo-streaming-fast-conformer-transducer-en-80ms-int8',trans,True,'English streaming, INT8.',80),
 ('nemotron','Nemotron Streaming 0.6B','transducer','csukuangfj2/sherpa-onnx-nemotron-speech-streaming-en-0.6b-160ms-int8-2026-04-25',trans,True,'Experimental on older phones. Large INT8 English streaming model; may not keep up.',128),
+('parakeetUnified','Parakeet Unified 0.6B','offlineTransducer','csukuangfj2/sherpa-onnx-nemo-parakeet-unified-en-0.6b-int8-non-streaming',trans,False,'English offline transcription. INT8 weights; high memory use.',80),
 ('parakeetV2','Parakeet TDT v2','offlineTransducer','csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8',trans,False,'English, INT8. Saved-text improvement; high memory use.',128),
 ('parakeetV3','Parakeet TDT v3','offlineTransducer','csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8',trans,False,'Multilingual, INT8. Saved-text improvement; high memory use.',128),
 ('parakeetRedux','Parakeet TDT Redux','offlineTransducer','csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-redux-int8',trans,False,'Experimental multilingual second pass. ONNX INT8 conversion; high memory use.',128),
@@ -46,7 +47,7 @@ specs=[
 ('senseVoice','SenseVoice Small','senseVoice','csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09',{'model':'model.int8.onnx','tokens':'tokens.txt'},False,'Saved-text improvement. English, Chinese, Cantonese, Japanese and Korean.',80),
 ('qwen','Qwen3-ASR 0.6B','qwen','csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25',{'frontend':'conv_frontend.onnx','encoder':'encoder.int8.onnx','decoder':'decoder.int8.onnx','tokenizer/merges.txt':'tokenizer/merges.txt','tokenizer/vocab.json':'tokenizer/vocab.json','tokenizer/tokenizer_config.json':'tokenizer/tokenizer_config.json'},False,'Experimental multilingual second pass. Large download and high memory use; CPU execution.',80),
 ]
-for identifier,title,name in [('whisperTiny','Whisper Tiny English · Q5','ggml-tiny.en-q5_1.bin'),('whisperBase','Whisper Base English · Q5','ggml-base.en-q5_1.bin'),('whisperBaseFull','Whisper Base English','ggml-base.en.bin'),('whisperSmall','Whisper Small English · Q5','ggml-small.en-q5_1.bin'),('whisperMedium','Whisper Medium English · Q5','ggml-medium.en-q5_0.bin'),('whisperTurbo','Whisper Large v3 Turbo · Q5','ggml-large-v3-turbo-q5_0.bin')]:
+for identifier,title,name in [('whisperTiny','Whisper Tiny English · Q5','ggml-tiny.en-q5_1.bin'),('whisperBase','Whisper Base English · Q5','ggml-base.en-q5_1.bin'),('whisperBaseFull','Whisper Base English','ggml-base.en.bin'),('whisperSmall','Whisper Small English · Q5','ggml-small.en-q5_1.bin'),('whisperMedium','Whisper Medium English · Q5','ggml-medium.en-q5_0.bin'),('whisperLarge','Whisper Large v3 · Q5','ggml-large-v3-q5_0.bin'),('whisperTurbo','Whisper Large v3 Turbo · Q5','ggml-large-v3-turbo-q5_0.bin')]:
     specs.append((identifier,title,'whisper','ggerganov/whisper.cpp',{'model':name},False,'Saved-text improvement. Quantized for lower storage.' if 'Q5' in title else 'Saved-text improvement. Original full-precision weights.',80))
 specs.append(('distilSmall','Distil-Whisper Small English','whisper','distil-whisper/distil-small.en',{'model':'ggml-distil-small.en.bin'},False,'Saved-text improvement. Distilled English Whisper.',80))
 # Download just one 160-ms EOU conversion, never all latency variants.
@@ -54,7 +55,16 @@ eou=json.loads((ROOT/'build/research/manifests/parakeet-realtime-eou-120m-coreml
 files={x['rfilename']:x['rfilename'] for x in eou['siblings'] if x['rfilename'].startswith('160ms/') and ('.mlmodelc/' in x['rfilename'] or x['rfilename']=='160ms/vocab.json')}
 specs.append(('parakeetEOU','Parakeet Realtime EOU 120M','parakeetEOU','FluidInference/parakeet-realtime-eou-120m-coreml',files,True,'English streaming. No built-in punctuation. Core ML conversion requires iOS 17+; iPhone X excluded for this option.',80))
 with concurrent.futures.ThreadPoolExecutor(6) as pool:
-    for m in pool.map(lambda x:hf(*x),specs): out.append(m)
+    for m in pool.map(lambda x:hf(*x),specs):
+        if m['id'] == 'parakeetUnified':
+            m.update(source='https://huggingface.co/nvidia/parakeet-unified-en-0.6b', license='NVIDIA Open Model License')
+        out.append(m)
+# Keep the Core ML sidecar pinned independently of the ONNX download.
+catalog = ROOT/'iScribr/ModelCatalog.json'
+if catalog.exists():
+    previous = next((m for m in json.loads(catalog.read_text()) if m['id'] == 'senseVoice'), {})
+    if 'neuralEngineFiles' in previous:
+        next(m for m in out if m['id'] == 'senseVoice')['neuralEngineFiles'] = previous['neuralEngineFiles']
 # Local language model, separate from the speech engines.
 repo='bartowski/SmolLM2-360M-Instruct-GGUF'
 name='SmolLM2-360M-Instruct-Q4_K_M.gguf'
@@ -70,5 +80,5 @@ if speaker_manifest.exists():
     out.append(dict(id='speakers',title='Speaker detection · Beta',family='diarization',live=False,detail='Local speaker identification for Moonshine. Experimental.',featureDim=0,source='https://github.com/moonshine-ai/moonshine',license='See model card',files=speaker_files))
 for model in out:
     if model['family']=='whisper':model['detail']='Experimental and off by default. May lag and replace correct words with mistakes. Use manually or opt in under Transcription settings.'
-(ROOT/'VoiceApp/ModelCatalog.json').write_text(json.dumps(out,indent=2)+'\n')
+(ROOT/'iScribr/ModelCatalog.json').write_text(json.dumps(out,indent=2)+'\n')
 print('Wrote',len(out),'models')

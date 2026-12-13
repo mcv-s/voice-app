@@ -6,7 +6,7 @@ if [ -z "$device" ]; then
     echo 'Boot an iPhone simulator in Xcode first, then run this script again.' >&2
     exit 1
 fi
-xcodebuild -project VoiceApp.xcodeproj -scheme voice-app -configuration Debug -destination "platform=iOS Simulator,id=$device" -derivedDataPath build build
-xcrun simctl install "$device" build/Build/Products/Debug-iphonesimulator/voice-app.app
-xcrun simctl terminate "$device" com.mcvs.voice-app 2>/dev/null || true
-xcrun simctl launch "$device" com.mcvs.voice-app
+xcodebuild -project iScribr.xcodeproj -scheme iScribr -configuration Debug -destination "platform=iOS Simulator,id=$device" -derivedDataPath build build
+xcrun simctl install "$device" build/Build/Products/Debug-iphonesimulator/iScribr.app
+xcrun simctl terminate "$device" com.iscribr.app 2>/dev/null || true
+xcrun simctl launch "$device" com.iscribr.app
