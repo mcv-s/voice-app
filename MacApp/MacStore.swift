@@ -68,7 +68,7 @@ final class MacStore: ObservableObject {
     }
     func start() {
         models.prepareNeuralEngine(for: UploadPreferences.model)
-        cloud.restore = { [weak self] in self?.restoreUploads($0, removed: $1) ?? false }
+        cloud.restore = { [weak self] in self?.restoreUploads($0, trashed: $1, removed: $2, cleared: $3) ?? false }
         cloud.onError = { [weak self] in self?.issue = $0 }
         cloud.update(uploads.map(\.job), deleted: deleted.flatMap { $0 }.map(\.job))
         cloud.start()
@@ -76,8 +76,9 @@ final class MacStore: ObservableObject {
         resume()
     }
 
-    private func restoreUploads(_ incoming: [UploadJob], removed: Set<UUID>) -> Bool {
+    private func restoreUploads(_ incoming: [UploadJob], trashed: [UploadJob], removed: Set<UUID>, cleared: Set<UUID>) -> Bool {
         let previous = uploads
+        let previousTrash = deleted
         let ids = Set(incoming.map(\.id)).union(removed)
         let cancelsActive = active.map { ids.contains($0.id) } ?? false
         uploads.removeAll { ids.contains($0.id) }
@@ -87,7 +88,17 @@ final class MacStore: ObservableObject {
             uploads.append(upload)
         }
         uploads.sort { $0.job.date < $1.job.date }
-        guard persist(notifyCloud: false) else { uploads = previous; return false }
+        let replaced = Set(incoming.map(\.id)).union(cleared).union(trashed.map(\.id))
+        deleted = deleted.map { batch in batch.filter { !replaced.contains($0.id) } }.filter { !$0.isEmpty }
+        if !trashed.isEmpty {
+            let existing = previous + previousTrash.flatMap { $0 }
+            deleted.append(trashed.map { job in
+                var upload = existing.first { $0.id == job.id } ?? MacUpload(job: job)
+                upload.job = job
+                return upload
+            })
+        }
+        guard persist(notifyCloud: false) else { uploads = previous; deleted = previousTrash; return false }
         selection.subtract(removed)
         if cancelsActive, let running = task {
             generation = UUID()
@@ -169,18 +180,41 @@ final class MacStore: ObservableObject {
     }
     func setModel(_ model: CaptionModel, for id: UUID) {
         guard item(id)?.job.status != .transcribing else { return }
+        UserDefaults.standard.set(model.rawValue, forKey: "uploadModel")
         removeWork(id); change(id) { $0.job.model = model; $0.job.progress = 0; $0.job.message = nil }
         models.prepareNeuralEngine(for: model)
     }
     func enqueue(_ ids: Set<UUID>) {
         for id in ids where item(id)?.job.status != .transcribing && item(id)?.job.status != .complete {
-            change(id) { $0.job.status = .queued; $0.job.message = nil }
+            let usePreference = item(id)?.watch == nil && item(id)?.job.status == .ready
+            change(id) {
+                if usePreference { $0.job.model = UploadPreferences.model }
+                $0.job.status = .queued
+                $0.job.message = nil
+            }
         }
         resume()
     }
+    func toggleTranscriptionPause(_ id: UUID) async {
+        guard let status = item(id)?.job.status else { return }
+        if status == .paused {
+            enqueue([id])
+            return
+        }
+        guard status == .queued || status == .transcribing else { return }
+        change(id) { $0.job.status = .paused }
+        if status == .transcribing, let running = task {
+            generation = UUID()
+            running.cancel()
+            await running.value
+        }
+        resume()
+    }
+
     func togglePause() { paused.toggle(); if !paused { resume() } }
     func transcribeAgain(_ ids: Set<UUID>, model: CaptionModel) {
         guard model.canTranscribeFiles else { return }
+        UserDefaults.standard.set(model.rawValue, forKey: "uploadModel")
         for id in ids where item(id)?.job.status != .transcribing {
             removeWork(id); watcher.resetExport(id)
             change(id) { $0.job.model = model; $0.job.status = .queued; $0.job.progress = 0; $0.job.message = nil; $0.exported = []; $0.exportIssue = nil }
@@ -269,5 +303,5 @@ final class MacStore: ObservableObject {
         guard let batch = deleted.popLast() else { return }
         uploads.append(contentsOf: batch.filter { restored in !uploads.contains { $0.id == restored.id } }); persist(restoring: Set(batch.map(\.id)))
     }
-    func prepareToQuit() async { watcher.stop(); task?.cancel(); models.cancelDownload(); await task?.value; persist() }
+    func prepareToQuit() async { watcher.stop(); task?.cancel(); models.cancelDownload(); models.cancelLinkedModelImport(); await task?.value; persist() }
 }

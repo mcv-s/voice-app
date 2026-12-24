@@ -3,38 +3,82 @@ import CryptoKit
 import Foundation
 import whisper
 
-// Disk writes are independent of decoding. Every converted microphone frame is
-// queued here before the live-caption buffer is allowed to discard stale audio.
+// Disk writes are independent of decoding. Stop explicitly if storage cannot
+// keep up, and drain the already accepted writes before closing the CAF.
 final class RefinementAudio: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.iscribr.app.audio-files", qos: .userInitiated)
+    private let stateLock = NSLock()
+    private let maxPendingFrames = 16_000 * 20
+    private var pendingFrames = 0
+    private var accepting = false
+    private var failure: String?
     private var file: AVAudioFile?
     private var url: URL?
-    private var failure: String?
+    private var writeBuffer: AVAudioPCMBuffer?
+    private var diskFailure: String?
     static let directory = FileManager.default.temporaryDirectory.appendingPathComponent("iScribrRefinement", isDirectory: true)
     func start(at destination: URL? = nil) async throws {
         try await perform {
-            self.file = nil; self.failure = nil
+            self.file = nil; self.writeBuffer = nil; self.diskFailure = nil
             let url = destination ?? Self.directory.appendingPathComponent(UUID().uuidString + ".caf")
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)!
-            self.file = try AVAudioFile(forWriting: url, settings: format.settings); self.url = url
+            let file = try AVAudioFile(forWriting: url, settings: format.settings)
+            #if os(iOS)
+            try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                                                  ofItemAtPath: url.path)
+            #endif
+            self.file = file; self.url = url
+            self.stateLock.withLock { self.failure = nil; self.accepting = true }
         }
     }
-    func enqueue(_ samples: [Float]) {
-        queue.async { do { try self.write(samples) } catch { self.failure = error.localizedDescription } }
+    @discardableResult
+    func enqueue(_ samples: [Float]) -> Bool {
+        guard !samples.isEmpty else { return true }
+        return stateLock.withLock {
+            guard accepting else { return false }
+            guard samples.count <= maxPendingFrames - pendingFrames else {
+                failure = "Storage couldn’t keep up. Recording stopped and the audio written so far was kept."
+                accepting = false
+                return false
+            }
+            pendingFrames += samples.count
+            queue.async {
+                defer { self.stateLock.withLock { self.pendingFrames -= samples.count } }
+                do { try self.write(samples) }
+                catch {
+                    let message = error.localizedDescription
+                    self.diskFailure = message
+                    self.stateLock.withLock { self.failure = message; self.accepting = false }
+                }
+            }
+            return true
+        }
     }
     func append(_ samples: [Float]) async throws { try await perform { try self.write(samples) } }
     private func write(_ samples: [Float]) throws {
-        if let failure { throw CaptionError.message(failure) }
+        if let diskFailure { throw CaptionError.message(diskFailure) }
         guard let file, !samples.isEmpty else { return }
-        let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(samples.count))!
+        if (writeBuffer?.frameCapacity ?? 0) < AVAudioFrameCount(samples.count) {
+            writeBuffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(samples.count))
+        }
+        guard let buffer = writeBuffer, let output = buffer.floatChannelData?[0] else {
+            throw CaptionError.message("Couldn't allocate the recording's audio buffer.")
+        }
         buffer.frameLength = AVAudioFrameCount(samples.count)
-        samples.withUnsafeBufferPointer { buffer.floatChannelData![0].update(from: $0.baseAddress!, count: samples.count) }
+        samples.withUnsafeBufferPointer { output.update(from: $0.baseAddress!, count: $0.count) }
         try file.write(from: buffer)
     }
-    func recordingError() async -> String? { await withCheckedContinuation { c in queue.async { c.resume(returning: self.failure) } } }
+    func recordingError() -> String? { stateLock.withLock { failure } }
     func close() async -> URL? {
-        await withCheckedContinuation { c in queue.async { self.file = nil; let url = self.url; self.url = nil; c.resume(returning: url) } }
+        stateLock.withLock { accepting = false }
+        return await withCheckedContinuation { c in
+            queue.async {
+                self.file = nil; self.writeBuffer = nil
+                let url = self.url; self.url = nil
+                c.resume(returning: url)
+            }
+        }
     }
     private func perform<T>(_ operation: @escaping @Sendable () throws -> T) async throws -> T {
         try await withCheckedThrowingContinuation { c in queue.async { do { c.resume(returning: try operation()) } catch { c.resume(throwing: error) } } }
@@ -42,9 +86,21 @@ final class RefinementAudio: @unchecked Sendable {
 }
 
 actor TranscriptRefiner {
-    // Context exists only while refining and is released when done or cancelled.
-    func refine(audio url: URL, model: URL) throws -> String {
+    private var refinementModel: URL?
+    private var refinementContext: OpaquePointer?
+    private var alignedContext: OpaquePointer?
+    private var alignedModel: URL?
+    private var alignedCaptionModel: CaptionModel?
+
+    deinit {
+        if let refinementContext { whisper_free(refinementContext) }
+        if let alignedContext { whisper_free(alignedContext) }
+    }
+
+    func prepareRefinement(model: URL) throws {
         try Task.checkCancellation()
+        if refinementModel == model, refinementContext != nil { return }
+        if let refinementContext { whisper_free(refinementContext); self.refinementContext = nil }
         var contextParams = whisper_context_default_params()
         #if os(macOS)
         contextParams.use_gpu = true
@@ -54,7 +110,18 @@ actor TranscriptRefiner {
         guard let context = model.path.withCString({ whisper_init_from_file_with_params($0, contextParams) }) else {
             throw CaptionError.message("Couldn't load Whisper. Live captions are preserved.")
         }
-        defer { whisper_free(context) }
+        refinementModel = model
+        refinementContext = context
+    }
+
+    func refine(samples: [Float]) throws -> String {
+        guard refinementContext != nil else { throw CaptionError.message("Whisper is not loaded.") }
+        let language = refinementContext.map { whisper_is_multilingual($0) != 0 } == true ? "auto" : "en"
+        return try samples.withUnsafeBufferPointer { try decodeRefinement($0, language: language) }
+    }
+
+    func refine(audio url: URL, model: URL) throws -> String {
+        try prepareRefinement(model: model)
         let audio = try AVAudioFile(forReading: url)
         var parts: [String] = []
         var offset: Int64 = 0
@@ -66,22 +133,9 @@ actor TranscriptRefiner {
             guard let buffer = AVAudioPCMBuffer(pcmFormat: audio.processingFormat, frameCapacity: count) else { break }
             try audio.read(into: buffer)
             guard let samples = buffer.floatChannelData?[0], buffer.frameLength > 0 else { break }
-            let n = Int(buffer.frameLength)
-            let energy = (0..<n).reduce(Float(0)) { $0 + samples[$1] * samples[$1] } / Float(n)
             let lastWindow = offset + Int64(count) >= audio.length
             offset += 16000 * 27
-            if energy <= 0.0000001 { if lastWindow { break }; continue }
-            var params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY)
-            params.n_threads = 2
-            params.no_context = true
-            params.no_timestamps = true
-            params.print_realtime = false; params.print_progress = false
-            params.print_timestamps = false; params.print_special = false
-            let part: String = try "en".withCString { language in
-                params.language = language
-                guard whisper_full(context, params, samples, Int32(n)) == 0 else { throw CaptionError.message("Refinement failed. Live captions are preserved.") }
-                return (0..<whisper_full_n_segments(context)).map { String(cString: whisper_full_get_segment_text(context, $0)) }.joined().trimmingCharacters(in: .whitespacesAndNewlines)
-            }
+            let part = try decodeRefinement(UnsafeBufferPointer(start: samples, count: Int(buffer.frameLength)))
             if !part.isEmpty { parts.append(part) }
             if lastWindow { break }
         }
@@ -90,19 +144,47 @@ actor TranscriptRefiner {
         guard !text.isEmpty else { throw CaptionError.message("No refined speech found. Live captions are preserved.") }
         return text
     }
+
+    private func decodeRefinement(_ samples: UnsafeBufferPointer<Float>, language: String = "en") throws -> String {
+        guard let context = refinementContext, let firstSample = samples.baseAddress, !samples.isEmpty else { return "" }
+        let energy = samples.reduce(Float(0)) { $0 + $1 * $1 } / Float(samples.count)
+        guard energy > 0.0000001 else { return "" }
+        var params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY)
+        params.n_threads = 2
+        params.no_context = true
+        params.no_timestamps = true
+        params.print_realtime = false; params.print_progress = false
+        params.print_timestamps = false; params.print_special = false
+        return try language.withCString { language in
+            params.language = language
+            guard whisper_full(context, params, firstSample, Int32(samples.count)) == 0 else {
+                throw CaptionError.message("Couldn't decode this part of the recording.")
+            }
+            return (0..<whisper_full_n_segments(context))
+                .map { String(cString: whisper_full_get_segment_text(context, $0)) }
+                .joined().trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
 }
 
 
 extension TranscriptRefiner {
     /// File transcription retains Whisper's native segment timestamps for review and captions.
-    func transcribeFile(audio url: URL, model: URL, resume: FileTranscriptionCheckpoint, checkpoint: @escaping @Sendable (FileTranscriptionCheckpoint) throws -> Void, update: @escaping @Sendable (Double, String) async -> Void) async throws -> FileTranscription {
+    func transcribeFile(audio url: URL, model: URL, progress: FileTranscriptionProgress, writer: FileCheckpointStore.Writer,
+                        update: @escaping @Sendable (Double, String) async -> Void) async throws -> FileTranscription {
         let cancellation = WhisperFileCancellation()
         return try await withTaskCancellationHandler {
-            try await transcribeFile(audio: url, model: model, resume: resume, cancellation: cancellation, checkpoint: checkpoint, update: update)
+            try await transcribeFile(audio: url, model: model, progress: progress, writer: writer, cancellation: cancellation, update: update)
         } onCancel: { cancellation.cancel() }
     }
-    private func transcribeFile(audio url: URL, model: URL, resume: FileTranscriptionCheckpoint, cancellation: WhisperFileCancellation, checkpoint: @escaping @Sendable (FileTranscriptionCheckpoint) throws -> Void, update: @escaping @Sendable (Double, String) async -> Void) async throws -> FileTranscription {
+
+    private func alignedContext(for model: URL, captionModel: CaptionModel) throws -> OpaquePointer {
         try Task.checkCancellation()
+        if let alignedContext {
+            if alignedModel == model, alignedCaptionModel == captionModel { return alignedContext }
+            whisper_free(alignedContext)
+            self.alignedContext = nil
+        }
         var contextParams = whisper_context_default_params()
         #if os(macOS)
         contextParams.use_gpu = true
@@ -111,7 +193,7 @@ extension TranscriptRefiner {
         #endif
         contextParams.flash_attn = false // Attention matrices are required for DTW alignment.
         contextParams.dtw_token_timestamps = true
-        switch resume.model {
+        switch captionModel {
         case .whisperTiny: contextParams.dtw_aheads_preset = WHISPER_AHEADS_TINY_EN
         case .whisperBase, .whisperBaseFull: contextParams.dtw_aheads_preset = WHISPER_AHEADS_BASE_EN
         case .whisperSmall: contextParams.dtw_aheads_preset = WHISPER_AHEADS_SMALL_EN
@@ -120,27 +202,43 @@ extension TranscriptRefiner {
         case .whisperTurbo: contextParams.dtw_aheads_preset = WHISPER_AHEADS_LARGE_V3_TURBO
         default: contextParams.dtw_aheads_preset = WHISPER_AHEADS_N_TOP_MOST; contextParams.dtw_n_top = 2
         }
-        guard let context = model.path.withCString({ whisper_init_from_file_with_params($0, contextParams) }) else { throw CaptionError.message("Couldn't load Whisper for subtitle alignment.") }
-        defer { whisper_free(context) }
+        guard let context = model.path.withCString({ whisper_init_from_file_with_params_no_state($0, contextParams) }) else {
+            throw CaptionError.message("Couldn't load Whisper for subtitle alignment.")
+        }
+        alignedContext = context
+        alignedModel = model
+        alignedCaptionModel = captionModel
+        return context
+    }
+
+    private func transcribeFile(audio url: URL, model: URL, progress: FileTranscriptionProgress,
+                                writer: FileCheckpointStore.Writer, cancellation: WhisperFileCancellation,
+                                update: @escaping @Sendable (Double, String) async -> Void) async throws -> FileTranscription {
+        let context = try alignedContext(for: model, captionModel: progress.state.model)
+        try Task.checkCancellation()
+        guard let decodeState = whisper_init_state(context) else {
+            throw CaptionError.message("Couldn't prepare Whisper for subtitle alignment.")
+        }
+        defer { whisper_free_state(decodeState) }
         let audio = try AVAudioFile(forReading: url)
         let duration = Double(audio.length) / 16000
-        var state = resume
-        var cues = state.cues
-        var language = whisper_is_multilingual(context) == 0 ? "en" : "auto"
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: audio.processingFormat, frameCapacity: 16000 * 30) else {
+            throw CaptionError.message("Couldn't allocate a Whisper audio window.")
+        }
+        var progress = progress
+        var language = progress.state.detectedLanguage ?? (whisper_is_multilingual(context) == 0 ? "en" : "auto")
         // Decode up to 30 seconds with context on both sides, committing only the
         // central window. A checkpoint never depends on temporary look-ahead text.
-        while state.nextSample < audio.length {
+        while progress.state.nextSample < audio.length {
             try Task.checkCancellation()
-            let first = state.nextSample, boundary = min(audio.length, first + 16000 * 26)
+            let first = progress.state.nextSample, boundary = min(audio.length, first + 16000 * 26)
             let decodeStart = max(0, first - 16000 * 2), decodeEnd = min(audio.length, boundary + 16000 * 2)
             audio.framePosition = decodeStart
-            let count = AVAudioFrameCount(decodeEnd - decodeStart)
-            let buffer = AVAudioPCMBuffer(pcmFormat: audio.processingFormat, frameCapacity: count)!
-            try audio.read(into: buffer)
-            guard let channel = buffer.floatChannelData?[0], buffer.frameLength > 0 else { break }
-            let samples = Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
+            let samples = try FileTranscriber.read(audio, into: buffer, count: decodeEnd - decodeStart)
             var committedBoundary = boundary
-            if !SubtitleAlignment.speechRegions(samples).isEmpty {
+            let speechRegions = SubtitleAlignment.speechRegions(samples)
+            var cues: [TranscriptCue] = []
+            if !speechRegions.isEmpty {
                 var params = whisper_full_default_params(WHISPER_SAMPLING_BEAM_SEARCH)
                 #if os(macOS)
                 params.n_threads = Int32(min(8, max(2, ProcessInfo.processInfo.activeProcessorCount / 2)))
@@ -158,20 +256,20 @@ extension TranscriptRefiner {
                 }
                 let status = language.withCString { language in
                     params.language = language; params.initial_prompt = nil
-                    return samples.withUnsafeBufferPointer { whisper_full(context, params, $0.baseAddress, Int32($0.count)) }
+                    return samples.withUnsafeBufferPointer { whisper_full_with_state(context, decodeState, params, $0.baseAddress, Int32($0.count)) }
                 }
                 try Task.checkCancellation()
                 guard status == 0 else { throw CaptionError.message("Whisper couldn't transcribe and align this file.") }
-                if language == "auto", let detected = whisper_lang_str(whisper_full_lang_id(context)) { language = String(cString: detected) }
+                if language == "auto", let detected = whisper_lang_str(whisper_full_lang_id_from_state(decodeState)) { language = String(cString: detected) }
                 var tokens: [AlignmentToken] = []
-                for segment in 0..<whisper_full_n_segments(context) {
-                    for index in 0..<whisper_full_n_tokens(context, segment) {
-                        let token = whisper_full_get_token_data(context, segment, index)
-                        guard token.id < whisper_token_eot(context), let string = whisper_full_get_token_text(context, segment, index) else { continue }
+                for segment in 0..<whisper_full_n_segments_from_state(decodeState) {
+                    for index in 0..<whisper_full_n_tokens_from_state(decodeState, segment) {
+                        let token = whisper_full_get_token_data_from_state(decodeState, segment, index)
+                        guard token.id < whisper_token_eot(context), let string = whisper_full_get_token_text_from_state(context, decodeState, segment, index) else { continue }
                         tokens.append(AlignmentToken(bytes: Data(bytes: string, count: strlen(string)), start: Double(token.t0) / 100, end: Double(token.t1) / 100, anchor: Double(token.t_dtw) / 100, probability: Double(token.p)))
                     }
                 }
-                let aligned = SubtitleAlignment.words(tokens: tokens, samples: samples, offset: Double(decodeStart) / 16000, duration: Double(samples.count) / 16000)
+                let aligned = SubtitleAlignment.words(tokens: tokens, speechRegions: speechRegions, offset: Double(decodeStart) / 16000, duration: Double(samples.count) / 16000)
                 let startSeconds = Double(first) / 16000, endSeconds = Double(boundary) / 16000
                 var commitEnd = endSeconds
                 if boundary < audio.length {
@@ -183,7 +281,7 @@ extension TranscriptRefiner {
                     committedBoundary = max(first + 1, min(boundary, Int64((commitEnd * 16000).rounded())))
                 }
                 var accepted: [TranscriptWord] = []
-                let previous = cues.last?.words?.last
+                let previous = progress.state.cues.last?.words?.last
                 for var word in aligned where (word.start + word.end) / 2 >= startSeconds && (boundary == audio.length || word.end <= commitEnd + 0.0001) {
                     let prior = accepted.last ?? previous
                     if let prior, word.start < prior.end, word.text.lowercased().filter({ $0.isLetter || $0.isNumber }) == prior.text.lowercased().filter({ $0.isLetter || $0.isNumber }) { continue }
@@ -191,14 +289,14 @@ extension TranscriptRefiner {
                     guard word.end > word.start else { continue }
                     accepted.append(word)
                 }
-                cues += SubtitleLayout.cues(words: accepted)
+                cues = SubtitleLayout.cues(words: accepted)
             }
-            state.nextSample = committedBoundary; state.cues = cues
-            try checkpoint(state)
-            await update(min(0.98, state.fraction), state.text)
+            try Task.checkCancellation()
+            try progress.commit(cues, through: committedBoundary, language: language, writer: writer)
+            await update(min(0.98, progress.state.fraction), progress.text)
         }
         try Task.checkCancellation()
-        return FileTranscription(text: cues.map(\.text).joined(separator: "\n"), cues: cues, duration: duration)
+        return progress.result(duration: duration)
     }
 
 }

@@ -6,6 +6,9 @@ import Foundation
 @MainActor
 extension VoiceStore {
     func runStreamingSmokeTestIfRequested() async {
+        if ProcessInfo.processInfo.arguments.contains("--recording-lifecycle-test") {
+            await runRecordingLifecycleSmokeTest()
+        }
         guard ProcessInfo.processInfo.arguments.contains("--streaming-smoke-test") else { return }
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let output = documents.appendingPathComponent("streaming-result.json")
@@ -121,6 +124,144 @@ extension VoiceStore {
         }
         if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) {
             try? data.write(to: output, options: .atomic)
+        }
+    }
+
+    private func runRecordingLifecycleSmokeTest() async {
+        let arguments = ProcessInfo.processInfo.arguments
+        guard arguments.contains("--microphone-fixture") else { return }
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let output = documents.appendingPathComponent("recording-lifecycle-result.json")
+        var report: [String: Any] = [:]
+        let previousModel = selectedModel
+        selectedModel = .fastConformer
+        defer {
+            selectedModel = previousModel
+            if let data = try? JSONSerialization.data(withJSONObject: report, options: .prettyPrinted) {
+                try? data.write(to: output, options: .atomic)
+            }
+        }
+        do {
+            let writer = RefinementAudio()
+            try await writer.start()
+            let accepted = writer.enqueue([Float](repeating: 0, count: 1600))
+            let overflow = !writer.enqueue([Float](repeating: 0, count: 16_000 * 21))
+            guard let audio = await writer.close() else { throw CaptionError.message("Audio backlog test did not create a file.") }
+            defer { try? FileManager.default.removeItem(at: audio) }
+            let savedBeforeOverflow = try AVAudioFile(forReading: audio).length == 1600
+            let backlogPassed = accepted && overflow && writer.recordingError() != nil && savedBeforeOverflow
+            report["overflow_preserves_accepted_audio"] = backlogPassed
+            report["capture_backlog_preserves_full_audio"] = try await AudioCapture.backlogRecordingSmokeTest()
+            report["pause_and_mute"] = try await AudioCapture.controlSmokeTest()
+
+            let leaveOpen = arguments.contains("--leave-recording-open")
+            #if targetEnvironment(simulator)
+            let checksTrash = arguments.contains("--recording-trash-test") &&
+                recordings.isEmpty && deletedRecordings.isEmpty && uploads.deletedUploads.isEmpty
+            #else
+            let checksTrash = false
+            #endif
+            var sessionsPassed = true
+            for session in 0..<(leaveOpen ? 1 : 2) {
+                await start()
+                guard let id = activeRecordingID, recording else {
+                    throw CaptionError.message(error ?? "Recording could not start.")
+                }
+                let checkpoint = RecordingCheckpoint.metadata(in: VoiceStore.directory, id: id)
+                let staged = RecordingCheckpoint.stagedAudio(in: VoiceStore.directory, named: id.uuidString + ".caf")
+                var checkpointReady = false
+                for _ in 0..<100 {
+                    let item = try JSONDecoder().decode(Transcript.self, from: Data(contentsOf: checkpoint))
+                    if item.duration >= 2, !item.text.isEmpty, FileManager.default.fileExists(atPath: staged.path) {
+                        checkpointReady = true
+                        break
+                    }
+                    try await Task.sleep(nanoseconds: 250_000_000)
+                }
+                let library = VoiceStore.directory.appendingPathComponent("transcripts.json")
+                let saved = (try? JSONDecoder().decode([Transcript].self, from: Data(contentsOf: library))) ?? []
+                let activePassed = checkpointReady && !saved.contains { $0.id == id }
+                report["active_checkpoint"] = activePassed
+                report["recording_id"] = id.uuidString
+                if leaveOpen {
+                    report["passed"] = activePassed && backlogPassed
+                    return
+                }
+                stop(askToKeep: checksTrash)
+                for _ in 0..<100 where busy { try await Task.sleep(nanoseconds: 100_000_000) }
+                let finished = recordings.first { $0.id == id }
+                if checksTrash {
+                    guard recordingAwaitingDecisionID == id, lastSavedID == nil else {
+                        throw CaptionError.message("Stopping did not queue a Keep or Delete choice.")
+                    }
+                    finishRecordingDecision(id, keep: session == 0)
+                    if session == 1 {
+                        guard !recordings.contains(where: { $0.id == id }),
+                              let item = deletedRecordings.first(where: { $0.id == id }),
+                              let url = audioURL(for: item) else {
+                            throw CaptionError.message("Deleting after Stop did not move the recording to Recently Deleted.")
+                        }
+                        let audioLength = try AVAudioFile(forReading: url).length
+                        restoreDeletedRecording(id)
+                        guard audioLength > 0, recordings.contains(where: { $0.id == id }), deletedRecordings.isEmpty else {
+                            throw CaptionError.message("Restoring did not return the recording and its audio.")
+                        }
+                        delete(id)
+                        guard let deletionDate = deletedRecordings.first?.deletedAt else {
+                            throw CaptionError.message("The deleted recording is missing its deletion date.")
+                        }
+                        let expiration = deletionDate.addingTimeInterval(RecentlyDeletedRetention.duration)
+                        expireDeletedRecordings(now: expiration.addingTimeInterval(-1))
+                        guard deletedRecordings.contains(where: { $0.id == id }) else {
+                            throw CaptionError.message("A recording expired before 30 days.")
+                        }
+                        expireDeletedRecordings(now: expiration)
+                        let cleared = deletedRecordings.isEmpty && recordings.contains { $0.id != id } &&
+                            !FileManager.default.fileExists(atPath: url.path)
+                        report["delete_restore_and_clear"] = cleared
+                        sessionsPassed = sessionsPassed && activePassed && cleared
+                        continue
+                    }
+                }
+                let savedAudio = try finished.flatMap(audioURL(for:)).map { try AVAudioFile(forReading: $0) }
+                sessionsPassed = sessionsPassed && activePassed && lastSavedID == id &&
+                    finished?.unfinished == false && (savedAudio?.length ?? 0) > 0 &&
+                    !FileManager.default.fileExists(atPath: checkpoint.path) &&
+                    !FileManager.default.fileExists(atPath: staged.path)
+            }
+            if checksTrash {
+                let fixture = documents.appendingPathComponent("streaming-fixture.wav")
+                let ids = await uploads.importFiles([fixture], model: UploadPreferences.model, enqueue: false)
+                guard let id = ids.first, let job = uploads.job(id) else {
+                    throw CaptionError.message("The upload fixture could not be imported.")
+                }
+                let source = uploads.source(job)
+                await uploads.delete([id])
+                uploads.restoreDeletedUploads([id])
+                guard uploads.job(id) != nil, FileManager.default.fileExists(atPath: source.path) else {
+                    throw CaptionError.message("Restoring a deleted upload did not return its original media.")
+                }
+                await uploads.delete([id])
+                guard let deletionDate = uploads.deletedUploads.first(where: { $0.id == id })?.deletedAt else {
+                    throw CaptionError.message("The deleted upload is missing its deletion date.")
+                }
+                let expiration = deletionDate.addingTimeInterval(RecentlyDeletedRetention.duration)
+                uploads.expireDeletedUploads(now: expiration.addingTimeInterval(-1))
+                let retained = uploads.deletedUploads.contains { $0.id == id }
+                uploads.expireDeletedUploads(now: expiration)
+                let expired = !uploads.deletedUploads.contains { $0.id == id } &&
+                    !FileManager.default.fileExists(atPath: source.path)
+                report["upload_restore_and_expiration"] = retained && expired
+                sessionsPassed = sessionsPassed && retained && expired
+            }
+            report["two_sessions_saved"] = sessionsPassed
+            report["passed"] = backlogPassed && sessionsPassed &&
+                report["capture_backlog_preserves_full_audio"] as? Bool == true &&
+                report["pause_and_mute"] as? Bool == true
+        } catch {
+            if recording { stop() }
+            report["passed"] = false
+            report["error"] = error.localizedDescription
         }
     }
 }

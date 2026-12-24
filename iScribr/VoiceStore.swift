@@ -3,36 +3,55 @@ import AVFoundation
 import Speech
 import OSLog
 
+enum RecordingRetention: String {
+    case ask, alwaysKeep, alwaysDelete
+    static let key = "recordingRetention"
+}
+
+@MainActor
+final class RecordingMeter: ObservableObject {
+    struct Reading: Equatable {
+        var level: Float = 0
+        var seconds = 0
+        var hint = "Tap Start, then speak or tap your microphone."
+    }
+
+    @Published private(set) var reading = Reading()
+
+    func update(level: Float, elapsed: TimeInterval, hint: String) {
+        let next = Reading(level: level, seconds: Int(max(0, elapsed)), hint: hint)
+        if reading != next { reading = next }
+    }
+}
 
 @MainActor
 final class VoiceStore: ObservableObject {
     @Published var text = ""
     @Published var captionBlocks: [LiveCaptionBlock] = []
     @Published var captionScrollVersion = 0
+    private(set) var captionsSkipped = false
     private var timeline = CaptionTimeline()
 
     let uploads = UploadQueue()
     let cloudSync = ICloudSync(directory: VoiceStore.directory)
     @Published var recordings: [Transcript] = []
+    @Published private(set) var preparingLiveCaptions = false
     @Published var recording = false
     @Published var busy = false { didSet { if !busy { uploads.resumeProcessing() } } }
     @Published private(set) var paused = false
     @Published private(set) var muted = false
-    @Published var ambientListening = UserDefaults.standard.bool(forKey: "ambientListening") {
+    @Published var ambientListening = UserDefaults.standard.object(forKey: "ambientListening") as? Bool ?? true {
         didSet { UserDefaults.standard.set(ambientListening, forKey: "ambientListening"); syncAudioControls() }
     }
     @Published var status = "Ready"
     @Published var error: String?
-    @Published var level: Float = 0
-    @Published var microphoneDB: Float = -60
-    @Published var microphoneInput = "Microphone"
-    @Published var microphoneHint = "Tap Start, then speak or tap your microphone."
-    @Published var elapsed: TimeInterval = 0
+    let recordingMeter = RecordingMeter()
+    private var elapsed: TimeInterval = 0
     @Published var selectedModel: CaptionModel = .fastConformer {
         didSet { UserDefaults.standard.set(selectedModel.rawValue, forKey: "captionModel") }
     }
     var recordingModel: CaptionModel? {
-        guard selectedModel.isLive, selectedModel.isSupported, ModelCatalog.installed(selectedModel) else { return nil }
+        guard selectedModel.isSpeechModel, !selectedModel.isFileOnly, selectedModel.isSupported, ModelCatalog.installed(selectedModel) else { return nil }
         return selectedModel
     }
     let models = ModelLibrary()
@@ -54,9 +73,12 @@ final class VoiceStore: ObservableObject {
     private var sessionRefinementModel: CaptionModel = .whisperBase
     private var refinementTask: Task<Void, Never>?
     @Published var lastSavedID: UUID?
+    @Published private(set) var recordingAwaitingDecisionID: UUID?
+    private var asksToKeepStoppedRecording = false
     @Published private(set) var activeRecordingID: UUID?
     private var sessionCaptionModel: CaptionModel = .zipformer
     private var lastCheckpoint = Date.distantPast
+    private let checkpointWriter = RecordingCheckpoint(directory: VoiceStore.directory)
     private let recognizer = CaptionEngine()
     private let audio = AudioCapture()
     private var loop: Task<Void, Never>?
@@ -72,17 +94,24 @@ final class VoiceStore: ObservableObject {
         selectedModel = CaptionModel(rawValue: UserDefaults.standard.string(forKey: "captionModel") ?? "") ?? .fastConformer
         do {
             try FileManager.default.createDirectory(at: Self.directory, withIntermediateDirectories: true)
+            deletedRecordings = (try? JSONDecoder().decode([Transcript].self, from: Data(contentsOf: trashURL))) ?? []
+            if dateLegacyDeletedRecordings() { _ = writeTrash(deletedRecordings) }
             if FileManager.default.fileExists(atPath: historyURL.path) {
                 recordings = try JSONDecoder().decode([Transcript].self, from: Data(contentsOf: historyURL))
+                let trashedIDs = Set(deletedRecordings.map(\.id))
+                recordings.removeAll { trashedIDs.contains($0.id) }
+                var recoveredLegacyRecording = false
                 for index in recordings.indices where recordings[index].unfinished == true {
                     if let url = audioURL(for: recordings[index]), let audio = try? AVAudioFile(forReading: url) {
                         recordings[index].duration = Double(audio.length) / audio.processingFormat.sampleRate
                         recordings[index].unfinished = false
+                        recoveredLegacyRecording = true
                     }
                 }
-                persist()
+                if recoveredLegacyRecording { persist() }
             }
-            deletedRecordings = (try? JSONDecoder().decode([Transcript].self, from: Data(contentsOf: trashURL))) ?? []
+            if applyClearedRecordings() { persist(); persistTrash() }
+            recoverRecordingCheckpoints()
             recoverTemporaryAudio()
         } catch { self.error = "Couldn't read saved transcripts: \(error.localizedDescription)" }
         cloudSync.onRestore = { [weak self] recordings, deleted in
@@ -92,15 +121,58 @@ final class VoiceStore: ObservableObject {
             self.recordings = recordings.filter { $0.id != self.activeRecordingID }
             if let active { self.recordings.insert(active, at: 0) }
             self.deletedRecordings = deleted.filter { $0.id != self.activeRecordingID }
+            self.dateLegacyDeletedRecordings()
+            self.applyClearedRecordings()
             self.persist(); self.persistTrash()
+            self.expireDeletedRecordings()
         }
         cloudSync.update(recordings: recordings, deleted: deletedRecordings)
+        expireDeletedRecordings()
         cloudSync.start()
         uploads.connect(to: self)
         interruption = NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] notification in
             guard let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                   AVAudioSession.InterruptionType(rawValue: raw) == .began else { return }
             Task { @MainActor in self?.stop(reason: "Audio interruption began") }
+        }
+    }
+
+    private func recoverRecordingCheckpoints() {
+        let files = FileManager.default
+        let folder = RecordingCheckpoint.folder(in: Self.directory)
+        guard let items = try? files.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else { return }
+        var recovered: [URL] = []
+        for url in items where url.pathExtension == "json" {
+            do {
+                var item = try JSONDecoder().decode(Transcript.self, from: Data(contentsOf: url))
+                guard item.id.uuidString == url.deletingPathExtension().lastPathComponent,
+                      let name = item.audioFile, name == item.id.uuidString + ".caf" else { continue }
+                if cloudSync.isRecordingCleared(item.id) ||
+                    deletedRecordings.contains(where: { $0.id == item.id }) ||
+                    recordings.contains(where: { $0.id == item.id && $0.unfinished != true }) {
+                    try? files.removeItem(at: url)
+                    continue
+                }
+                if item.duration == 0, let audio = audioURL(for: item), !files.fileExists(atPath: audio.path) {
+                    // Startup was interrupted before an audio file was created.
+                    try? files.removeItem(at: url)
+                    continue
+                }
+                let audio = try RecordingCheckpoint.promoteAudio(in: Self.directory, named: name)
+                if let file = try? AVAudioFile(forReading: audio) {
+                    item.duration = Double(file.length) / file.processingFormat.sampleRate
+                }
+                item.unfinished = false
+                recordings.removeAll { $0.id == item.id }
+                recordings.append(item)
+                recovered.append(url)
+            } catch { self.error = "Couldn't recover an interrupted recording: " + error.localizedDescription }
+        }
+        if !recovered.isEmpty {
+            recordings.sort { $0.date > $1.date }
+            if persist() {
+                for url in recovered { try? files.removeItem(at: url) }
+            }
         }
     }
 
@@ -133,7 +205,8 @@ final class VoiceStore: ObservableObject {
     }
 
     func start(saveAudio: Bool = true) async {
-        guard !recording, !busy else { return }
+        guard !recording, !busy, recordingAwaitingDecisionID == nil else { return }
+        preparingLiveCaptions = true
         busy = true
         await uploads.suspendForRecording()
         notesAITask?.cancel()
@@ -143,7 +216,10 @@ final class VoiceStore: ObservableObject {
         await refinementTask?.value
         if refiningID != nil { refinementStatus = "Refinement cancelled · live transcript kept" }
         refiningID = nil
-        defer { busy = false }
+        defer {
+            if !recording { preparingLiveCaptions = false }
+            busy = false
+        }
         let allowed: Bool
         #if DEBUG
         // Fixture capture never opens a microphone or an AVAudioSession.
@@ -163,7 +239,7 @@ final class VoiceStore: ObservableObject {
             return
         }
         guard let sessionModel = recordingModel else {
-            error = "Choose an installed live model in Settings → Models first."
+            error = "Choose an installed voice model in Settings → Models first."
             return
         }
         sessionCaptionModel = sessionModel
@@ -176,47 +252,52 @@ final class VoiceStore: ObservableObject {
                 return
             }
         }
+        var pendingID: UUID?
         do {
             status = "Loading captions…"
-            try await recognizer.start(model: sessionModel)
+            try await recognizer.start(model: sessionModel, incremental: true)
             lastSavedID = nil
-            timeline = CaptionTimeline(); captionBlocks = []
+            timeline = CaptionTimeline(); captionBlocks = []; captionsSkipped = false
             let id = UUID()
+            pendingID = id
             let name = id.uuidString + ".caf"
-            let destination = Self.directory.appendingPathComponent("Recordings").appendingPathComponent(name)
+            let item = Transcript(id: id, text: "", audioFile: name, unfinished: true, duration: 0)
+            _ = try await checkpointWriter.save(item, blocks: [], elapsed: 0)
+            let destination = RecordingCheckpoint.stagedAudio(in: Self.directory, named: name)
             try await refinementAudio.start(at: destination)
             paused = false; muted = false; syncAudioControls()
-            try audio.start(audioSink: { [refinementAudio] samples in refinementAudio.enqueue(samples) })
+            try audio.start(bufferedCaptions: !sessionModel.isLive, audioSink: { [refinementAudio] samples in refinementAudio.enqueue(samples) })
             activeRecordingID = id
-            recordings.insert(Transcript(id: id, text: "", audioFile: name, unfinished: true, duration: 0), at: 0)
-            persist(); lastCheckpoint = Date()
-            microphoneHint = "Speak or tap your microphone to test it."; level = 0; microphoneDB = -60
+            recordings.insert(item, at: 0)
+            lastCheckpoint = Date()
+            recordingMeter.update(level: 0, elapsed: 0, hint: "Speak or tap your microphone to test it.")
             text = ""; elapsed = 0; started = Date(); recording = true
-            UIApplication.shared.isIdleTimerDisabled = true
+            DisplaySleep.prevent(.recording, while: true)
             status = "Listening"
             await liveActivity.start(id: id)
             var lastSignal = Date()
             meter = Task { [weak self] in
                 while !Task.isCancelled {
                     guard let self else { return }
-                    if let failure = await self.refinementAudio.recordingError() { self.error = failure; self.stop(reason: "Audio file error"); return }
+                    if let failure = self.refinementAudio.recordingError() { self.error = failure; self.stop(reason: "Audio file error"); return }
                     let input = self.audio.microphoneSnapshot()
-                    self.level = max(input.level, self.level * 0.75)
-                    self.microphoneDB = input.decibels
-                    self.microphoneInput = input.inputName
+                    guard !Task.isCancelled else { return }
                     self.elapsed = Double(input.convertedFrames) / 16000
+                    let level = max(input.level, self.recordingMeter.reading.level * 0.75)
+                    let hint: String
                     if input.decibels > -50 { lastSignal = Date() }
-                    if self.paused { self.microphoneHint = "Paused" }
-                    else if self.muted { self.microphoneHint = "Muted" }
+                    if self.paused { hint = "Paused" }
+                    else if self.muted { hint = "Muted" }
                     else if Date().timeIntervalSince(self.started) > 2 && input.receivedBuffers == 0 {
-                        self.microphoneHint = "No audio arriving. Check the microphone input and permissions."
+                        hint = "No audio arriving. Check the microphone input and permissions."
                     } else if Date().timeIntervalSince(self.started) > 2 && input.convertedFrames == 0 {
-                        self.microphoneHint = "Microphone connected, but audio isn't reaching captions."
+                        hint = "Microphone connected, but audio isn't reaching captions."
                     } else if Date().timeIntervalSince(lastSignal) > 3 {
-                        self.microphoneHint = "Input is quiet. Speak or tap the microphone to test it."
+                        hint = "Input is quiet. Speak or tap the microphone to test it."
                     } else {
-                        self.microphoneHint = "Microphone active"
+                        hint = "Microphone active"
                     }
+                    self.recordingMeter.update(level: level, elapsed: self.elapsed, hint: hint)
                     try? await Task.sleep(nanoseconds: 100_000_000)
                 }
             }
@@ -224,7 +305,17 @@ final class VoiceStore: ObservableObject {
         } catch {
             await recognizer.cancel()
             audio.stop()
-            if let url = await refinementAudio.close(), activeRecordingID == nil { try? FileManager.default.removeItem(at: url) }
+            audio.clearBufferedAudio()
+            _ = await refinementAudio.close()
+            if let id = pendingID {
+                let staged = RecordingCheckpoint.stagedAudio(in: Self.directory, named: id.uuidString + ".caf")
+                if let file = try? AVAudioFile(forReading: staged), file.length > 0 {
+                    recoverRecordingCheckpoints()
+                } else {
+                    try? FileManager.default.removeItem(at: staged)
+                    try? FileManager.default.removeItem(at: RecordingCheckpoint.metadata(in: Self.directory, id: id))
+                }
+            }
             liveActivity.end(elapsed: elapsed, saved: false)
             self.error = error.localizedDescription; status = "Couldn't start"
         }
@@ -235,56 +326,99 @@ final class VoiceStore: ObservableObject {
             while recording {
                 if let slice = try audio.takeLatest() { try await consume(slice) }
                 else {
-                    if let update = try await recognizer.poll() { await apply(update) }
+                    if let update = try await recognizer.poll() { apply(update) }
                     try await Task.sleep(nanoseconds: 30_000_000)
                 }
             }
             while let tail = try audio.takeLatest(final: true) { try await consume(tail) }
-            await apply(try await recognizer.accept([], final: true))
+            apply(try await recognizer.accept([], final: true))
         } catch {
             Logger(subsystem: Bundle.main.bundleIdentifier ?? "com.iscribr.app", category: "capture").error("Capture loop ended: \(error.localizedDescription, privacy: .public)")
             self.error = error.localizedDescription
             stop(reason: "Recognition error")
         }
         await recognizer.cancel()
-        _ = await refinementAudio.close()
-        if let index = recordings.firstIndex(where: { $0.id == activeRecordingID }) { recordings[index].unfinished = false }
-        audio.stop(); recording = false; meter?.cancel(); level = 0
-        UIApplication.shared.isIdleTimerDisabled = false
-        checkpoint(final: true)
+        let closedAudio = await refinementAudio.close()
+        if let failure = refinementAudio.recordingError() { error = failure }
+        if let closedAudio, let file = try? AVAudioFile(forReading: closedAudio) {
+            elapsed = Double(file.length) / file.processingFormat.sampleRate
+        }
+        audio.stop(); audio.clearBufferedAudio(); recording = false; meter?.cancel(); meter = nil
+        recordingMeter.update(level: 0, elapsed: elapsed, hint: recordingMeter.reading.hint)
+        DisplaySleep.prevent(.recording, while: false)
         let savedID = activeRecordingID
+        await checkpoint(final: true)
+        var promoted = false
+        if let index = recordings.firstIndex(where: { $0.id == savedID }), let name = recordings[index].audioFile {
+            do {
+                _ = try RecordingCheckpoint.promoteAudio(in: Self.directory, named: name)
+                recordings[index].unfinished = false
+                promoted = true
+            } catch { self.error = "Recording audio is still in local recovery: " + error.localizedDescription }
+        }
         activeRecordingID = nil
-        lastSavedID = savedID
-        status = "Saved"
-        liveActivity.end(elapsed: elapsed)
+        let saved = promoted && persist()
+        if saved, let savedID { try? FileManager.default.removeItem(at: RecordingCheckpoint.metadata(in: Self.directory, id: savedID)) }
+        let retention = UserDefaults.standard.string(forKey: RecordingRetention.key)
+            .flatMap(RecordingRetention.init(rawValue:)) ?? .ask
+        let stopChoice = asksToKeepStoppedRecording && saved ? retention : .alwaysKeep
+        asksToKeepStoppedRecording = false
+        status = saved ? "Saved" : "Recovery pending"
+        switch stopChoice {
+        case .ask: recordingAwaitingDecisionID = savedID
+        case .alwaysKeep: lastSavedID = savedID
+        case .alwaysDelete:
+            if let savedID, !discardStoppedRecording(savedID) { lastSavedID = savedID }
+        }
+        liveActivity.end(elapsed: elapsed, saved: saved)
         endFinishingBackgroundTask()
+        loop = nil
         busy = false
-        if let id = savedID { generateNotes(id) }
+        if saved, let id = lastSavedID { generateNotes(id) }
     }
-    private func checkpoint(final: Bool = false) {
+    private func checkpoint(final: Bool = false) async {
         guard let id = activeRecordingID, let index = recordings.firstIndex(where: { $0.id == id }), final || Date().timeIntervalSince(lastCheckpoint) >= 2 else { return }
-        recordings[index].text = text
-        recordings[index].duration = elapsed
-        recordings[index].cues = timeline.blocks.map { TranscriptCue(start: $0.start, end: max($0.start, min($0.end, elapsed)), text: $0.text, speaker: $0.speaker) }
-        lastCheckpoint = Date(); persist()
+        lastCheckpoint = Date()
+        let recording = recordings[index]
+        let blocks = timeline.blocks
+        do {
+            let snapshot = try await checkpointWriter.save(recording, blocks: blocks, elapsed: elapsed)
+            updateRecordingSnapshot(snapshot)
+        } catch {
+            self.error = "Couldn't save recording checkpoint: " + error.localizedDescription
+            if final {
+                // The library save can still succeed after a checkpoint write fails.
+                updateRecordingSnapshot(RecordingCheckpoint.snapshot(recording, blocks: blocks, elapsed: elapsed))
+            }
+        }
+    }
+    private func updateRecordingSnapshot(_ snapshot: Transcript) {
+        guard let index = recordings.firstIndex(where: { $0.id == snapshot.id }) else { return }
+        var recording = recordings[index]
+        recording.text = snapshot.text
+        recording.duration = snapshot.duration
+        recording.cues = snapshot.cues
+        recordings[index] = recording
+        text = snapshot.text
     }
     private func consume(_ slice: LiveAudioSlice) async throws {
-        if slice.skippedFrames > 0 || slice.restartStream { await apply(try await recognizer.skip(to: Double(slice.startFrame) / 16000)) }
+        if slice.skippedFrames > 0 || slice.restartStream { apply(try await recognizer.skip(to: Double(slice.startFrame) / 16000)) }
         try await consume(slice.samples)
     }
-    private func display(_ raw: String) -> String {
-        sessionCaptionModel.usesSentenceCase ? CaptionFormatter.sentenceCase(raw) : raw
-    }
     private func consume(_ samples: [Float]) async throws {
-        await apply(try await recognizer.accept(samples))
-        checkpoint()
+        apply(try await recognizer.accept(samples))
+        preparingLiveCaptions = false
+        await checkpoint()
     }
-    private func apply(_ result: CaptionResult) async {
-        if result.lines.isEmpty { text = display(result.text); return }
-        let old = timeline.text
-        timeline.update(result.lines, sentenceCase: sessionCaptionModel.usesSentenceCase)
-        text = timeline.text; captionBlocks = timeline.blocks
-        if old != text { captionScrollVersion += 1 }
+    private func apply(_ result: CaptionResult) {
+        guard !result.lines.isEmpty else { return }
+        if !captionsSkipped { captionsSkipped = result.lines.contains { $0.id.hasPrefix("catchup-") } }
+        let changes = timeline.update(result.lines, sentenceCase: sessionCaptionModel.usesSentenceCase)
+        if changes.visible { captionBlocks = timeline.blocks }
+        if changes.text { captionScrollVersion += 1 }
+    }
+    func copyableCaptionText() -> String {
+        activeRecordingID == nil ? text : timeline.text
     }
 
     private func refine(_ transcript: Transcript, audioURL: URL, model: CaptionModel) {
@@ -296,7 +430,7 @@ final class VoiceStore: ObservableObject {
             guard let self else { return }
             defer { if self.refiningID == transcript.id { self.refiningID = nil; self.uploads.resumeProcessing() } }
             do {
-                let result = try await FileTranscriber().transcribe(audioURL, model: model) { [weak self] progress, _ in
+                let result = try await FileTranscriber().transcribe(audioURL, model: model, recordedPCM: true) { [weak self] progress, _ in
                     await self?.updateRefinementProgress(progress, for: transcript.id)
                 }
                 guard !Task.isCancelled, self.refiningID == transcript.id,
@@ -330,7 +464,7 @@ final class VoiceStore: ObservableObject {
         guard ModelCatalog.installed(model) else { return false }
         if model.isNotesAI { return notesAISettings.selectedModel == model }
         if model == .speakers { return selectedModel.spec?.family == "moonshine" && UserDefaults.standard.bool(forKey: "betaSpeakers") }
-        return AppLayout.isDesktop ? UploadPreferences.model == model : recordingModel == model
+        return AppLayout.isDesktop || model.isFileOnly ? UploadPreferences.model == model : recordingModel == model
     }
     func modelInUse(_ model: CaptionModel) -> Bool {
         uploads.activeModel == model || (activeRecordingID != nil && (model == sessionCaptionModel || model == .speakers)) ||
@@ -340,7 +474,7 @@ final class VoiceStore: ObservableObject {
         guard ModelCatalog.installed(model), model.isSupported, model != .speakers else { return }
         if model.isNotesAI {
             notesAISettings.selectedModel = model
-        } else if model.isLive && !AppLayout.isDesktop {
+        } else if !AppLayout.isDesktop && !model.isFileOnly {
             selectRecordingModel(model)
             return
         } else {
@@ -351,8 +485,9 @@ final class VoiceStore: ObservableObject {
     }
 
     func selectRecordingModel(_ model: CaptionModel) {
-        guard model.isLive, model.isSupported, ModelCatalog.installed(model) else { return }
+        guard model.isSpeechModel, !model.isFileOnly, model.isSupported, ModelCatalog.installed(model) else { return }
         selectedModel = model
+        models.prepareNeuralEngine(for: model)
         models.notice(recording || busy ? "Model selected. This choice applies to the next recording." : "Model is selected.")
     }
 
@@ -398,7 +533,7 @@ final class VoiceStore: ObservableObject {
     }
     func resumePendingNotes() {
         guard !recording, !busy, refiningID == nil, generatingNotesID == nil,
-              let next = recordings.first(where: { ((notesAISettings.automaticSummaries && $0.summary == nil) || (notesAISettings.automaticTitles && $0.generatedTitle == nil)) && !$0.text.isEmpty && !attemptedNotes.contains($0.id) }) else { return }
+              let next = recordings.first(where: { $0.id != recordingAwaitingDecisionID && ((notesAISettings.automaticSummaries && $0.summary == nil) || (notesAISettings.automaticTitles && $0.generatedTitle == nil)) && !$0.text.isEmpty && !attemptedNotes.contains($0.id) }) else { return }
         generateNotes(next.id)
     }
     func rename(_ id: UUID, title: String) {
@@ -406,6 +541,7 @@ final class VoiceStore: ObservableObject {
         recordings[index].generatedTitle = String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(100)); persist()
     }
     func saveImported(_ transcript: Transcript) {
+        guard !cloudSync.isRecordingCleared(transcript.id) else { return }
         recordings.removeAll { $0.id == transcript.id }
         deletedRecordings.removeAll { $0.id == transcript.id }
         recordings.insert(transcript, at: 0); persist(); persistTrash()
@@ -432,11 +568,14 @@ final class VoiceStore: ObservableObject {
         muted.toggle(); syncAudioControls(); status = paused ? "Paused" : muted ? "Muted" : "Listening"
         liveActivity.update(paused: paused, muted: muted, elapsed: elapsed)
     }
-    func stop(reason: String = "Stop button") {
+    func stop(reason: String = "Stop button", askToKeep: Bool = false) {
         guard recording else { return }
+        asksToKeepStoppedRecording = askToKeep
         Logger(subsystem: Bundle.main.bundleIdentifier ?? "com.iscribr.app", category: "capture").notice("Stopping capture: \(reason, privacy: .public)")
         elapsed = Double(audio.microphoneSnapshot().convertedFrames) / 16000
-        recording = false; busy = true; audio.stop(); meter?.cancel(); level = 0
+        preparingLiveCaptions = false
+        recording = false; busy = true; audio.stop(); meter?.cancel()
+        recordingMeter.update(level: 0, elapsed: elapsed, hint: recordingMeter.reading.hint)
         status = "Finishing…"
         liveActivity.update(paused: paused, muted: muted, elapsed: elapsed, phase: "Finishing")
         if finishBackgroundTask == .invalid {
@@ -445,41 +584,147 @@ final class VoiceStore: ObservableObject {
             }
         }
     }
+    func finishRecordingDecision(_ id: UUID, keep: Bool) {
+        guard recordingAwaitingDecisionID == id else { return }
+        recordingAwaitingDecisionID = nil
+        if keep {
+            lastSavedID = id
+            generateNotes(id)
+        } else if !discardStoppedRecording(id) { lastSavedID = id }
+    }
+    private func discardStoppedRecording(_ id: UUID) -> Bool {
+        delete(id)
+        guard !recordings.contains(where: { $0.id == id }) else { return false }
+        text = ""; captionBlocks = []; timeline = CaptionTimeline(); captionsSkipped = false
+        status = "Ready"
+        recordingMeter.update(level: 0, elapsed: 0, hint: RecordingMeter.Reading().hint)
+        return true
+    }
     private func endFinishingBackgroundTask() {
         guard finishBackgroundTask != .invalid else { return }
         UIApplication.shared.endBackgroundTask(finishBackgroundTask); finishBackgroundTask = .invalid
     }
     func audioURL(for transcript: Transcript) -> URL? {
         guard let name = transcript.audioFile, name == URL(fileURLWithPath: name).lastPathComponent else { return nil }
+        if transcript.unfinished == true {
+            let staged = RecordingCheckpoint.stagedAudio(in: Self.directory, named: name)
+            if FileManager.default.fileExists(atPath: staged.path) { return staged }
+        }
         return Self.directory.appendingPathComponent("Recordings").appendingPathComponent(name)
     }
     func delete(_ id: UUID) {
         guard activeRecordingID != id else { error = "Stop this recording before deleting it."; return }
-        let item = recordings.first { $0.id == id }
+        guard var item = recordings.first(where: { $0.id == id }) else { return }
+        item.deletedAt = .now
+        let trash = [item] + deletedRecordings.filter { $0.id != id }
+        guard writeTrash(trash) else { return }
         if refiningID == id { refinementTask?.cancel(); refiningID = nil }
         if generatingNotesID == id { notesAITask?.cancel(); generatingNotesID = nil }
         recordings.removeAll { $0.id == id }
-        if let item { deletedRecordings.insert(item, at: 0) }
-        persist(); persistTrash()
+        deletedRecordings = trash
+        if lastSavedID == id { lastSavedID = nil }
+        persist()
     }
     func undoDelete() {
-        guard !deletedRecordings.isEmpty else { return }
-        let item = deletedRecordings.removeFirst()
-        recordings.append(item); recordings.sort { $0.date > $1.date }; persist(); persistTrash()
+        guard let id = deletedRecordings.first?.id else { return }
+        restoreDeletedRecording(id)
+    }
+    func restoreDeletedRecording(_ id: UUID) {
+        restoreDeletedRecordings([id])
+    }
+    func restoreDeletedRecordings(_ ids: Set<UUID>) {
+        let restored = deletedRecordings.filter { ids.contains($0.id) }.map { item in
+            var item = item
+            item.deletedAt = nil
+            return item
+        }
+        guard !restored.isEmpty else { return }
+        let previous = recordings
+        recordings.removeAll { ids.contains($0.id) }
+        recordings.append(contentsOf: restored)
+        recordings.sort { $0.date > $1.date }
+        let trash = deletedRecordings.filter { !ids.contains($0.id) }
+        guard persist(sync: false), writeTrash(trash) else {
+            recordings = previous
+            return
+        }
+        deletedRecordings = trash
+        cloudSync.update(recordings: savedLibrary, deleted: trash)
+    }
+    func clearDeletedRecordings(_ ids: Set<UUID>? = nil) {
+        let toClear = deletedRecordings.filter { ids?.contains($0.id) ?? true }
+        guard !toClear.isEmpty else { return }
+        do {
+            try cloudSync.clearRecordings(toClear)
+            applyClearedRecordings()
+            persist()
+            persistTrash()
+        } catch { self.error = "Couldn't clear Recently Deleted: " + error.localizedDescription }
+    }
+    func expireDeletedRecordings(now: Date = .now) {
+        let cutoff = now.addingTimeInterval(-RecentlyDeletedRetention.duration)
+        clearDeletedRecordings(Set(deletedRecordings.filter { ($0.deletedAt ?? now) <= cutoff }.map(\.id)))
+    }
+    func expireRecentlyDeleted() {
+        expireDeletedRecordings()
+        uploads.expireDeletedUploads()
+    }
+    @discardableResult
+    private func dateLegacyDeletedRecordings() -> Bool {
+        let date = Date()
+        var changed = false
+        for index in deletedRecordings.indices where deletedRecordings[index].deletedAt == nil {
+            deletedRecordings[index].deletedAt = cloudSync.recordingDeletionDate(deletedRecordings[index].id) ?? date
+            changed = true
+        }
+        deletedRecordings.sort { ($0.deletedAt ?? date) > ($1.deletedAt ?? date) }
+        return changed
+    }
+    @discardableResult
+    private func applyClearedRecordings() -> Bool {
+        let cleared = cloudSync.clearedRecordings
+        guard !cleared.isEmpty else { return false }
+        let previousCount = recordings.count + deletedRecordings.count
+        recordings.removeAll { cloudSync.isRecordingCleared($0.id) }
+        deletedRecordings.removeAll { cloudSync.isRecordingCleared($0.id) }
+        let retainedAudio = Set((recordings + deletedRecordings).compactMap(\.audioFile))
+        let files = FileManager.default
+        for item in cleared {
+            var urls = [RecordingCheckpoint.metadata(in: Self.directory, id: item.id)]
+            if let name = item.audioFile, !retainedAudio.contains(name), let audio = audioURL(for: item) {
+                urls.append(audio)
+                urls.append(RecordingCheckpoint.stagedAudio(in: Self.directory, named: name))
+            }
+            for url in urls where files.fileExists(atPath: url.path) {
+                do { try files.removeItem(at: url) }
+                catch { self.error = "Couldn't remove deleted recording files: " + error.localizedDescription }
+            }
+        }
+        return recordings.count + deletedRecordings.count != previousCount
     }
     private func persistTrash() {
-        do {
-            try JSONEncoder().encode(deletedRecordings).write(to: trashURL, options: .atomic)
-            cloudSync.update(recordings: recordings, deleted: deletedRecordings)
+        if writeTrash(deletedRecordings) {
+            cloudSync.update(recordings: savedLibrary, deleted: deletedRecordings)
         }
-        catch { self.error = "Couldn't save deleted recording recovery: " + error.localizedDescription }
+    }
+    private func writeTrash(_ trash: [Transcript]) -> Bool {
+        do {
+            try JSONEncoder().encode(trash).write(to: trashURL, options: .atomic)
+            return true
+        }
+        catch { self.error = "Couldn't save deleted recording recovery: " + error.localizedDescription; return false }
     }
     func removeModel(_ model: CaptionModel) {
         guard model != .apple else { models.report("Apple manages its speech files in iOS Settings."); return }
         guard !modelInUse(model), models.downloading != model else { models.report("This model is in use. Wait for processing to finish before removing it."); return }
-        let alternatives = CaptionModel.allCases.filter { $0 != model && $0 != .apple && $0.isLive && $0.isSupported && ModelCatalog.installed($0) }
-        if model.isLive && alternatives.isEmpty { models.report("You can't remove this model because it's your only downloaded live voice model. Download another live model first."); return }
-        if selectedModel == model { selectedModel = alternatives.contains(.fastConformer) ? .fastConformer : alternatives[0] }
+        if model.isSpeechModel && !model.isFileOnly {
+            let alternatives = CaptionModel.speechModels.filter { !$0.isFileOnly && $0 != model && $0 != .apple && $0.isSupported && ModelCatalog.installed($0) }
+            guard let fallback = alternatives.first else {
+                models.report("Download another voice model before removing your only downloaded voice model.")
+                return
+            }
+            if selectedModel == model { selectRecordingModel(alternatives.contains(.fastConformer) ? .fastConformer : fallback) }
+        }
         if model.isNotesAI && notesAISettings.selectedModel == model { notesAISettings.enabled = false }
         if model == .speakers { UserDefaults.standard.set(false, forKey: "betaSpeakers") }
         models.remove(model)
@@ -488,7 +733,7 @@ final class VoiceStore: ObservableObject {
         guard !recording, !busy else { error = "Stop recording before resetting."; return false }
         notesAITask?.cancel(); refinementTask?.cancel()
         await notesAITask?.value; await refinementTask?.value
-        guard models.downloading == nil else { error = "Cancel the model download before resetting."; return false }
+        guard models.downloading == nil, !models.importingLinkedModel else { error = "Cancel the model download before resetting."; return false }
         await uploads.reset()
         do {
             await cloudSync.suspendForReset()
@@ -503,9 +748,11 @@ final class VoiceStore: ObservableObject {
             UserDefaults.standard.set(36.0, forKey: "captionSize")
             UserDefaults.standard.set("system", forKey: "appearanceMode")
             UserDefaults.standard.set(true, forKey: "bottomNavigation")
-            selectedModel = .fastConformer; ambientListening = false
+            selectedModel = .fastConformer; ambientListening = true
             notesAISettings.enabled = false; notesAISettings.selectedModel = .notesAI; recordings = []; deletedRecordings = []; attemptedNotes = []
-            text = ""; captionBlocks = []; elapsed = 0; lastSavedID = nil; error = nil
+            text = ""; captionBlocks = []; timeline = CaptionTimeline(); captionsSkipped = false
+            elapsed = 0; recordingMeter.update(level: 0, elapsed: 0, hint: RecordingMeter.Reading().hint)
+            lastSavedID = nil; error = nil
             generatingNotesID = nil; refiningID = nil; refinementStatus = ""; notesAIMessage = ""; status = "Ready"
             models.didReset(); persist(); persistTrash()
             cloudSync.resumeAfterReset()
@@ -513,12 +760,23 @@ final class VoiceStore: ObservableObject {
             return true
         } catch { cloudSync.resumeAfterReset(); uploads.resumeCloudAfterReset(); self.error = "Reset couldn't finish: " + error.localizedDescription; return false }
     }
-    private func persist() {
-        do {
-            try JSONEncoder().encode(recordings).write(to: historyURL, options: .atomic)
-            cloudSync.update(recordings: recordings, deleted: deletedRecordings)
+    private var savedLibrary: [Transcript] {
+        recordings.filter { item in
+            guard item.id != activeRecordingID else { return false }
+            guard item.unfinished == true, let name = item.audioFile else { return true }
+            return !FileManager.default.fileExists(atPath: RecordingCheckpoint.stagedAudio(in: Self.directory, named: name).path)
         }
-        catch { self.error = "Couldn't save: \(error.localizedDescription). Copy the text before closing." }
+    }
+
+    @discardableResult
+    private func persist(sync: Bool = true) -> Bool {
+        do {
+            let library = savedLibrary
+            try JSONEncoder().encode(library).write(to: historyURL, options: .atomic)
+            if sync { cloudSync.update(recordings: library, deleted: deletedRecordings) }
+            return true
+        }
+        catch { self.error = "Couldn't save: \(error.localizedDescription). Copy the text before closing."; return false }
     }
 }
 
@@ -541,18 +799,19 @@ extension VoiceStore {
             if !ModelCatalog.installed(.whisperTiny) { await models.install(.whisperTiny) }
             guard ModelCatalog.installed(.whisperTiny) else { throw CaptionError.message(models.message) }
             selectModel(.whisperTiny)
-            report["real_download_and_selection"] = UploadPreferences.model == .whisperTiny && recordingModel == .moonshineTiny && !isSelected(.whisperTiny)
+            report["real_download_and_selection"] = recordingModel == .whisperTiny && isSelected(.whisperTiny) &&
+                UserDefaults.standard.string(forKey: "uploadModel") == previousFile
             let file = try AVAudioFile(forReading: docs.appendingPathComponent("streaming-fixture.wav"))
             let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length))!
             try file.read(into: buffer)
             let samples = Array(UnsafeBufferPointer(start: buffer.floatChannelData![0], count: Int(buffer.frameLength)))
             let turn = samples + [Float](repeating: 0, count: 48000)
             timeline = CaptionTimeline()
-            try await recognizer.start(model: .moonshineSmall)
+            try await recognizer.start(model: .moonshineSmall, incremental: true)
             for offset in stride(from: 0, to: turn.count, by: 1600) { try await consume(Array(turn[offset..<min(offset + 1600, turn.count)])) }
-            await apply(try await recognizer.skip(to: Double(turn.count * 2) / 16000))
+            apply(try await recognizer.skip(to: Double(turn.count * 2) / 16000))
             for offset in stride(from: 0, to: turn.count, by: 1600) { try await consume(Array(turn[offset..<min(offset + 1600, turn.count)])) }
-            await apply(try await recognizer.accept([], final: true))
+            apply(try await recognizer.accept([], final: true))
             report["latest_caption_after_gap"] = timeline.blocks.contains { $0.start >= Double(turn.count * 2) / 16000 && $0.text.lowercased().contains("good morning") }
             report["speaker_beta_default_off"] = !UserDefaults.standard.bool(forKey: "betaSpeakers")
             report["summaries_beta_default_off"] = !notesAISettings.enabled

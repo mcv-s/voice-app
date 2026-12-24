@@ -9,13 +9,18 @@ actor MoonshineRecognizer {
     private var text = ""
     private var finished = false
     private var lines: [RecognitionLine] = []
+    private var seenLineCount = 0
+    private var quietFrames = 0
+    private var hasIncompleteLine = false
+    private var identifiesSpeakers = false
 
     func start(model: CaptionModel) throws {
         guard ModelCatalog.installed(model), let arch = model.spec?.arch else {
             throw CaptionError.message("Download \(model.title) in Settings → Models first.")
         }
         var settings = [("vad_max_segment_duration", "10")]
-        if UserDefaults.standard.bool(forKey: "betaSpeakers"), ModelCatalog.installed(.speakers) {
+        identifiesSpeakers = UserDefaults.standard.bool(forKey: "betaSpeakers") && ModelCatalog.installed(.speakers)
+        if identifiesSpeakers {
             settings += [("identify_speakers", "true"), ("diarization_model_dir", ModelCatalog.directory(.speakers).path),
                          ("diarization_cluster_window_sec", "30"), ("diarization_cluster_cadence", "3")]
         }
@@ -34,8 +39,11 @@ actor MoonshineRecognizer {
         guard stream >= 0 else { throw failure(stream) }
         try check(moonshine_start_stream(transcriber, stream))
         pendingFrames = 0; text = ""; lines = []; finished = false
+        seenLineCount = 0; quietFrames = 0; hasIncompleteLine = false
     }
-    func accept(_ samples: [Float], final: Bool) throws -> CaptionResult {
+    var canRotateLiveStream: Bool { !identifiesSpeakers && quietFrames >= 16_000 && !hasIncompleteLine }
+
+    func accept(_ samples: [Float], final: Bool, incremental: Bool = false) throws -> CaptionResult {
         guard stream >= 0, !finished else { throw CaptionError.message("No active Moonshine stream.") }
         let start = Date()
         if !samples.isEmpty {
@@ -43,6 +51,10 @@ actor MoonshineRecognizer {
                 try check(moonshine_transcribe_add_audio_to_stream(transcriber, stream, $0.baseAddress, UInt64($0.count), 16000, 0))
             }
             pendingFrames += samples.count
+            if incremental && !identifiesSpeakers {
+                let energy = samples.reduce(Float(0)) { $0 + $1 * $1 } / Float(samples.count)
+                quietFrames = energy < 0.00001 ? quietFrames + samples.count : 0
+            }
         }
         // Decode every 300 ms of audio. Never repeatedly encode a sliding window.
         if final || pendingFrames >= 4800 {
@@ -50,18 +62,31 @@ actor MoonshineRecognizer {
             var result: UnsafeMutablePointer<transcript_t>?
             try check(moonshine_transcribe_stream(transcriber, stream, 0, &result))
             if let result, let lines = result.pointee.lines {
-                self.lines = (0..<Int(result.pointee.line_count)).map { index in
+                let count = Int(result.pointee.line_count)
+                hasIncompleteLine = count > 0 && lines[count - 1].is_complete == 0
+                // Only the last previously seen line can still change its text.
+                // Speaker assignments can also change on earlier lines.
+                let first = incremental && !identifiesSpeakers ? max(0, min(seenLineCount, count) - 1) : 0
+                let updates: [RecognitionLine] = (first..<count).compactMap { index in
                     let line = lines[index]
+                    if incremental && index < seenLineCount - 1 && line.have_speakers_changed == 0 { return nil }
+                    guard let raw = line.text, raw.pointee != 0 else { return nil }
                     let speaker: Int?
                     if let spans = line.speaker_spans, line.speaker_span_count > 0 {
                         let all = UnsafeBufferPointer(start: spans, count: Int(line.speaker_span_count))
                         speaker = all.max(by: { $0.duration < $1.duration }).map { Int($0.speaker_index) }
                     } else { speaker = nil }
-                    return RecognitionLine(id: "moon-\(line.id)", text: line.text.map { String(cString: $0) } ?? "",
+                    return RecognitionLine(id: "moon-\(line.id)", text: String(cString: raw),
                                            start: Double(line.start_time), end: Double(line.start_time + line.duration),
                                            complete: line.is_complete != 0 || final, speaker: speaker)
-                }.filter { !$0.text.isEmpty }
-                text = self.lines.map(\.text).joined(separator: "\n")
+                }
+                seenLineCount = count
+                if incremental {
+                    pendingFrames = 0
+                    return CaptionResult(text: "", decodeSeconds: Date().timeIntervalSince(start), lines: updates)
+                }
+                self.lines = updates
+                text = updates.map(\.text).joined(separator: "\n")
             }
             pendingFrames = 0
         }

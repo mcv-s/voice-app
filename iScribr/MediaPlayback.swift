@@ -70,7 +70,7 @@ final class MediaPlayback: ObservableObject {
         else {
             #if os(iOS)
             do {
-                try AVAudioSession.sharedInstance().setCategory(.playback)
+                try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
                 try AVAudioSession.sharedInstance().setActive(true)
             } catch {
                 self.error = error.localizedDescription

@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		2C24864A3170AC150A430002 /* Frameworks/crispasr.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 2C24864A3170AC150A430001 /* Frameworks/crispasr.xcframework */; };
+		2C24864A3170AC150A430003 /* Frameworks/crispasr.xcframework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 2C24864A3170AC150A430001 /* Frameworks/crispasr.xcframework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		710000000000000000000003 /* Shared/ShareInbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = 710000000000000000000012 /* Shared/ShareInbox.swift */; };
 		71AB00000000000000000201 /* Shared/ShareProcessingRequest.swift in Sources */ = {isa = PBXBuildFile; fileRef = 71AB00000000000000000001 /* Shared/ShareProcessingRequest.swift */; };
 		B00000000000000000000001 /* Frameworks/sherpa-onnx.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = B00000000000000000000003 /* Frameworks/sherpa-onnx.xcframework */; };
@@ -41,6 +43,7 @@
 			dstSubfolderSpec = 10;
 			files = (
 				E00000000000000000000003 /* Frameworks/llama.xcframework in Embed Frameworks */,
+				2C24864A3170AC150A430003 /* Frameworks/crispasr.xcframework in Embed Frameworks */,
 				D00000000000000000000003 /* Frameworks/MoonshineIsolated.xcframework in Embed Frameworks */,
 				C00000000000000000000002 /* Frameworks/whisper.xcframework in Embed Frameworks */,
 			);
@@ -61,6 +64,7 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		2C24864A3170AC150A430001 /* Frameworks/crispasr.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = Frameworks/crispasr.xcframework; sourceTree = "<group>"; };
 		710000000000000000000012 /* Shared/ShareInbox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Shared/ShareInbox.swift; sourceTree = "<group>"; };
 		71AB00000000000000000001 /* Shared/ShareProcessingRequest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Shared/ShareProcessingRequest.swift; sourceTree = "<group>"; };
 		71AB00000000000000000002 /* iScribr/AppStoragePaths.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = iScribr/AppStoragePaths.swift; sourceTree = "<group>"; };
@@ -95,6 +99,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				E00000000000000000000001 /* Frameworks/llama.xcframework in Frameworks */,
+				2C24864A3170AC150A430002 /* Frameworks/crispasr.xcframework in Frameworks */,
 				D00000000000000000000001 /* Frameworks/MoonshineIsolated.xcframework in Frameworks */,
 				C00000000000000000000001 /* Frameworks/whisper.xcframework in Frameworks */,
 				B00000000000000000000001 /* Frameworks/sherpa-onnx.xcframework in Frameworks */,
@@ -136,6 +141,7 @@
 			isa = PBXGroup;
 			children = (
 				E00000000000000000000002 /* Frameworks/llama.xcframework */,
+				2C24864A3170AC150A430001 /* Frameworks/crispasr.xcframework */,
 				D00000000000000000000002 /* Frameworks/MoonshineIsolated.xcframework */,
 				A00000000000000000000005 /* iScribr */,
 				F00000000000000000000010 /* Shared/RecordingActivityAttributes.swift */,
@@ -312,7 +318,7 @@
 				CODE_SIGN_ENTITLEMENTS = Configuration/iScribr.entitlements;
 				"CODE_SIGN_IDENTITY[sdk=iphonesimulator*]" = "-";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 19;
+				CURRENT_PROJECT_VERSION = 26;
 				DEVELOPMENT_TEAM = R55CY7T4H5;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "Configuration/App-Info.plist";
@@ -321,7 +327,6 @@
 				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "Use on-device Apple Speech when selected for live captions. Audio stays on this device.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
-				INFOPLIST_KEY_UISupportedInterfaceOrientations = UIInterfaceOrientationPortrait;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -353,7 +358,7 @@
 				"CODE_SIGNING_ALLOWED[sdk=iphonesimulator*]" = NO;
 				CODE_SIGN_ENTITLEMENTS = Configuration/iScribr.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 19;
+				CURRENT_PROJECT_VERSION = 26;
 				DEVELOPMENT_TEAM = R55CY7T4H5;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "Configuration/App-Info.plist";
@@ -362,7 +367,6 @@
 				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "Use on-device Apple Speech when selected for live captions. Audio stays on this device.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
-				INFOPLIST_KEY_UISupportedInterfaceOrientations = UIInterfaceOrientationPortrait;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -394,7 +398,7 @@
 				"CODE_SIGNING_ALLOWED[sdk=iphonesimulator*]" = YES;
 				"CODE_SIGN_IDENTITY[sdk=iphonesimulator*]" = "-";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 19;
+				CURRENT_PROJECT_VERSION = 26;
 				DEVELOPMENT_TEAM = R55CY7T4H5;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = RecordingActivity/Info.plist;
@@ -421,7 +425,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				"CODE_SIGNING_ALLOWED[sdk=iphonesimulator*]" = NO;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 19;
+				CURRENT_PROJECT_VERSION = 26;
 				DEVELOPMENT_TEAM = R55CY7T4H5;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = RecordingActivity/Info.plist;

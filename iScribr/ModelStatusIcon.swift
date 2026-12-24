@@ -9,6 +9,16 @@ struct ModelStatusIcon: View {
     private var inUse: Bool { selected && downloaded }
     var body: some View {
         Image(systemName: inUse ? "checkmark.circle.fill" : downloaded ? "arrow.down.circle.fill" : "arrow.down.circle")
+            .overlay(alignment: .bottomTrailing) {
+                if model.isLinked {
+                    Image(systemName: "link")
+                        .font(.system(size: 9, weight: .semibold))
+                        .padding(2)
+                        .background(.background, in: Circle())
+                        .offset(x: 4, y: 3)
+                        .accessibilityHidden(true)
+                }
+            }
             .foregroundColor(inUse ? VoiceTheme.accent : .secondary)
     }
 }
@@ -99,7 +109,7 @@ struct ModelSortMenu: View {
                 }
             }
         } label: {
-            Image(systemName: "line.3.horizontal.decrease.circle")
+            Image(systemName: "line.3.horizontal.decrease")
         }
         .accessibilityLabel("Sort models")
         .accessibilityValue(sort.title)
@@ -116,21 +126,15 @@ struct ModelRatingsBanner: View {
 
 struct ModelLibraryRows<Row: View>: View {
     let models: [CaptionModel]
-    let sort: ModelLibrarySort
+    let sort: ModelLibrarySort?
     let selected: (CaptionModel) -> Bool
     @ViewBuilder let row: (CaptionModel) -> Row
 
     var body: some View {
-        if sort == .downloaded {
-            let groups = ModelGroups(models, selected: selected)
-            if !groups.using.isEmpty { Section("Using") { ForEach(groups.using, content: row) } }
-            if !groups.downloaded.isEmpty { Section("Downloaded") { ForEach(groups.downloaded, content: row) } }
-            if !groups.available.isEmpty { Section("Not downloaded") { ForEach(groups.available, content: row) } }
-        } else {
-            Section {
-                ForEach(sort.ordered(models), content: row)
-            }
-        }
+        let groups = ModelGroups(models, sort: sort, selected: selected)
+        if !groups.using.isEmpty { Section("Using") { ForEach(groups.using, content: row) } }
+        if !groups.downloaded.isEmpty { Section("Downloaded") { ForEach(groups.downloaded, content: row) } }
+        if !groups.available.isEmpty { Section("Not downloaded") { ForEach(groups.available, content: row) } }
     }
 }
 

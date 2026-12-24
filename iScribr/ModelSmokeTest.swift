@@ -13,8 +13,12 @@ extension VoiceStore {
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let destination = documents.appendingPathComponent("model-results.json")
         var reports: [[String: Any]] = []
-        busy = true; UIApplication.shared.isIdleTimerDisabled = true
-        defer { busy = false; UIApplication.shared.isIdleTimerDisabled = false }
+        busy = true
+        DisplaySleep.prevent(.modelSmokeTest, while: true)
+        defer {
+            busy = false
+            DisplaySleep.prevent(.modelSmokeTest, while: false)
+        }
         for model in requested {
             var report: [String: Any] = ["model": model.rawValue, "device": UIDevice.current.model, "os": UIDevice.current.systemVersion]
             do {
@@ -27,7 +31,13 @@ extension VoiceStore {
                 let samples = Array(UnsafeBufferPointer(start: buffer.floatChannelData![0], count: Int(buffer.frameLength)))
                 status = "Testing " + model.title
                 let load = Date()
-                if model.isLive {
+                if model.isFileOnly {
+                    let result = try await FileTranscriber().transcribe(fixture, model: model) { _, _ in }
+                    report["decode_seconds"] = Date().timeIntervalSince(load)
+                    report["text"] = result.text
+                    report["aligned_words"] = result.cues.flatMap { $0.words ?? [] }.count
+                    report["passed"] = !result.text.isEmpty
+                } else if model.isLive || args.contains("--buffered-captions") {
                     let engine = CaptionEngine()
                     try await engine.start(model: model)
                     report["load_seconds"] = Date().timeIntervalSince(load)
@@ -63,6 +73,11 @@ extension VoiceStore {
                     let text = try await OfflineRecognizer().refine(audio: fixture, model: model)
                     report["decode_seconds"] = Date().timeIntervalSince(load)
                     report["text"] = text; report["passed"] = !text.isEmpty
+                    if model.spec?.family != "whisper", samples.count <= 15 * 16000 {
+                        let fileResult = try await FileTranscriber().transcribe(fixture, model: model) { _, _ in }
+                        report["file_matches_single_window"] = fileResult.text == text
+                        report["passed"] = !text.isEmpty && fileResult.text == text
+                    }
                 }
                 report["audio_seconds"] = Double(samples.count) / 16000
                 if let seconds = report["decode_seconds"] as? Double { report["real_time_factor"] = seconds / (Double(samples.count) / 16000) }

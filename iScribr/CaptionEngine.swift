@@ -5,6 +5,7 @@ actor CaptionEngine {
     private var sherpa: StreamingRecognizer?
     private var moonshine: MoonshineRecognizer?
     private var eou: ParakeetEOURecognizer?
+    private var buffered: BufferedCaptionRecognizer?
     private let apple = AppleCaptionEngine()
     private var model: CaptionModel = .zipformer
     private var history: [RecognitionLine] = []
@@ -12,50 +13,92 @@ actor CaptionEngine {
     private var epoch = 0
     private var offset = 0.0
     private var acceptedEnd = 0.0
+    private var incremental = false
+    private var livePartial: RecognitionLine?
+    private var coveredEnd = 0.0
 
-    func start(model: CaptionModel) async throws {
+    func start(model: CaptionModel, incremental: Bool = false, at seconds: Double = 0) async throws {
         await cancel()
         self.model = model
-        history = []; epochLines = []; epoch = 0; offset = 0; acceptedEnd = 0
-        guard model.isLive else { throw CaptionError.message("Choose a streaming model for live captions.") }
-        if model == .apple { try await apple.start() }
+        self.incremental = incremental
+        epoch = 0; offset = seconds; acceptedEnd = seconds; coveredEnd = seconds
+        guard model.isSpeechModel, model.isSupported else { throw CaptionError.message("Choose a supported voice model for live captions.") }
+        if model == .apple { try await apple.start(incremental: incremental) }
         else if model.spec?.family == "moonshine" {
             let engine = MoonshineRecognizer(); moonshine = engine
             try await engine.start(model: model)
         } else if model == .parakeetEOU {
             let engine = ParakeetEOURecognizer(); eou = engine
             try await engine.start(model: model)
-        } else {
+        } else if model.isLive {
             let engine = StreamingRecognizer(); sherpa = engine
             try await engine.start(model: model)
+        } else {
+            let engine = BufferedCaptionRecognizer(model: model)
+            try await engine.prepare()
+            buffered = engine
         }
     }
     func accept(_ samples: [Float], final: Bool = false) async throws -> CaptionResult {
         acceptedEnd += Double(samples.count) / 16000
         let result: CaptionResult
-        if let moonshine { result = try await moonshine.accept(samples, final: final) }
-        else if let eou { result = try await eou.accept(samples, final: final) }
-        else if let sherpa { result = try await sherpa.accept(samples, final: final) }
+        if let moonshine { result = try await moonshine.accept(samples, final: final, incremental: incremental) }
+        else if let eou { result = try await eou.accept(samples, final: final, incremental: incremental) }
+        else if let sherpa { result = try await sherpa.accept(samples, final: final, incremental: incremental) }
+        else if let buffered { result = try await buffered.accept(samples, final: final, incremental: incremental) }
         else { result = try await apple.accept(samples, final: final) }
-        return wrap(result)
+        var update = wrap(result)
+        if incremental, !final, let moonshine, acceptedEnd - offset >= 120, await moonshine.canRotateLiveStream {
+            let flushed = wrap(try await moonshine.accept([], final: true, incremental: true))
+            update.lines.append(contentsOf: flushed.lines)
+            try await restartStream(at: acceptedEnd)
+        }
+        return update
     }
     private func wrap(_ result: CaptionResult) -> CaptionResult {
-        epochLines = result.lines.map { RecognitionLine(id: "\(epoch)-" + $0.id, text: $0.text, start: offset + $0.start, end: offset + $0.end, complete: $0.complete, speaker: $0.speaker) }
+        let adjusted = result.lines.map { RecognitionLine(id: "\(epoch)-" + $0.id, text: $0.text, start: offset + $0.start, end: offset + $0.end, complete: $0.complete, speaker: $0.speaker) }
+        if incremental {
+            for line in adjusted {
+                coveredEnd = max(coveredEnd, line.end)
+                if !line.complete { livePartial = line }
+                else if livePartial?.id == line.id { livePartial = nil }
+            }
+            return CaptionResult(text: "", decodeSeconds: result.decodeSeconds, lines: adjusted)
+        }
+        epochLines = adjusted
         let lines = history + epochLines
         return CaptionResult(text: lines.isEmpty ? result.text : lines.map(\.text).joined(separator: "\n"), decodeSeconds: result.decodeSeconds, lines: lines)
     }
     func skip(to seconds: Double) async throws -> CaptionResult {
+        if incremental {
+            var lines: [RecognitionLine] = []
+            if let buffered { lines = wrap(try await buffered.accept([], final: true, incremental: true)).lines }
+            if let partial = livePartial {
+                lines.append(RecognitionLine(id: partial.id, text: partial.text, start: partial.start, end: partial.end, complete: true, speaker: partial.speaker))
+            }
+            if seconds > coveredEnd {
+                lines.append(RecognitionLine(id: "catchup-\(epoch)", text: "…", start: coveredEnd, end: seconds, complete: true))
+            }
+            try await restartStream(at: seconds)
+            return CaptionResult(text: "", decodeSeconds: 0, lines: lines)
+        }
+        if let buffered { _ = wrap(try await buffered.accept([], final: true)) }
         history += epochLines.map { RecognitionLine(id: $0.id, text: $0.text, start: $0.start, end: $0.end, complete: true, speaker: $0.speaker) }
         let coveredEnd = epochLines.map(\.end).max() ?? offset
         if seconds > coveredEnd {
             history.append(RecognitionLine(id: "catchup-\(epoch)", text: "…", start: coveredEnd, end: seconds, complete: true))
         }
+        try await restartStream(at: seconds)
+        return CaptionResult(text: history.map(\.text).joined(separator: "\n"), decodeSeconds: 0, lines: history)
+    }
+    private func restartStream(at seconds: Double) async throws {
         epoch += 1; offset = seconds; acceptedEnd = seconds; epochLines = []
+        coveredEnd = seconds; livePartial = nil
         if let moonshine { try await moonshine.resetStream() }
         else if let sherpa { try await sherpa.start(model: model) }
         else if let eou { try await eou.resetStream() }
-        else { try await apple.start() }
-        return CaptionResult(text: history.map(\.text).joined(separator: "\n"), decodeSeconds: 0, lines: history)
+        else if let buffered { await buffered.reset() }
+        else { try await apple.start(incremental: incremental) }
     }
     /// Finish and restart bounded file windows while retaining native model allocations.
     func beginFileWindow(at seconds: Double) async throws {
@@ -63,6 +106,7 @@ actor CaptionEngine {
         if let moonshine { try await moonshine.resetStream() }
         else if let sherpa { try await sherpa.start(model: model) }
         else if let eou { try await eou.resetStream() }
+        else if let buffered { await buffered.reset() }
         else { try await apple.start() }
     }
     func poll() async throws -> CaptionResult? {
@@ -70,8 +114,59 @@ actor CaptionEngine {
         return nil
     }
     func cancel() async {
-        sherpa = nil; moonshine = nil; eou = nil
+        sherpa = nil; moonshine = nil; eou = nil; buffered = nil
+        history = []; epochLines = []; livePartial = nil
         await apple.cancel()
+    }
+}
+
+private actor BufferedCaptionRecognizer {
+    private let model: CaptionModel
+    private let decoder = OfflineRecognizer()
+    private let sampleRate = 16_000
+    private var pending: [Float] = []
+    private var lines: [RecognitionLine] = []
+    private var decodedSamples = 0
+
+    init(model: CaptionModel) { self.model = model }
+
+    func prepare() async throws { try await decoder.prepareBuffered(model: model) }
+
+    func accept(_ samples: [Float], final: Bool, incremental: Bool = false) async throws -> CaptionResult {
+        let started = Date()
+        let window = sampleRate * 6
+        var updates: [RecognitionLine] = []
+        pending.append(contentsOf: samples)
+        while pending.count >= window || (final && !pending.isEmpty) {
+            let count = pending.count >= window ? windowEnd(near: window) : pending.count
+            let text = try await decoder.decodeBuffered(Array(pending.prefix(count)), model: model)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty {
+                updates.append(RecognitionLine(id: "batch-\(decodedSamples)", text: text,
+                                             start: Double(decodedSamples) / Double(sampleRate),
+                                             end: Double(decodedSamples + count) / Double(sampleRate), complete: true))
+            }
+            decodedSamples += count
+            pending.removeFirst(count)
+        }
+        if !incremental { lines.append(contentsOf: updates); updates = lines }
+        return CaptionResult(text: incremental ? "" : updates.map(\.text).joined(separator: "\n"), decodeSeconds: Date().timeIntervalSince(started), lines: updates)
+    }
+
+    private func windowEnd(near limit: Int) -> Int {
+        // Prefer ending at a quiet 100ms interval within the final second.
+        let step = sampleRate / 10
+        for end in stride(from: limit, through: limit - sampleRate, by: -step) {
+            let energy = pending[(end - step)..<end].reduce(Float(0)) { $0 + $1 * $1 } / Float(step)
+            if energy < 0.00001 { return end }
+        }
+        return limit
+    }
+
+    func reset() {
+        pending.removeAll(keepingCapacity: true)
+        lines.removeAll(keepingCapacity: true)
+        decodedSamples = 0
     }
 }
 
@@ -79,10 +174,10 @@ private actor AppleCaptionEngine {
     private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
-    private var text = ""
-    private var committed = ""
     private var failure: String?
     private var completedLines: [RecognitionLine] = []
+    private var segment = 0
+    private var incremental = false
     private var acceptedFrames = 0
     private var segmentStart = 0
     private var currentWords = ""
@@ -90,14 +185,15 @@ private actor AppleCaptionEngine {
     private var stopping = false
     private var generation = UUID()
 
-    func start() throws {
+    func start(incremental: Bool = false) throws {
         cancel()
         guard let recognizer, recognizer.isAvailable else { throw CaptionError.message("Apple Speech is unavailable. Try Zipformer in Settings.") }
         guard recognizer.supportsOnDeviceRecognition else {
             throw CaptionError.message("Apple's on-device English recognition isn't available here. Choose another offline model in Settings.")
         }
-        text = ""; committed = ""; failure = nil; stopping = false
-        completedLines = []; acceptedFrames = 0; segmentStart = 0; currentWords = ""
+        self.incremental = incremental
+        failure = nil; stopping = false
+        segment = 0; acceptedFrames = 0; segmentStart = 0
         beginRequest()
     }
     private func beginRequest() {
@@ -119,14 +215,14 @@ private actor AppleCaptionEngine {
     }
     private func update(words: String?, final: Bool, message: String?, token: UUID) {
         guard generation == token else { return }
-        if let words { currentWords = words; text = committed + (committed.isEmpty || words.isEmpty ? "" : "\n") + words }
+        if let words { currentWords = words }
         if let message, !stopping { failure = "Apple Speech stopped: \(message). Your text will be saved."; finished = true }
         else if final {
             finished = true
             if !stopping {
-                completedLines.append(RecognitionLine(id: "apple-\(completedLines.count)", text: currentWords, start: Double(segmentStart) / 16000, end: Double(acceptedFrames) / 16000, complete: true))
+                completedLines.append(RecognitionLine(id: "apple-\(segment)", text: currentWords, start: Double(segmentStart) / 16000, end: Double(acceptedFrames) / 16000, complete: true))
+                segment += 1
                 segmentStart = acceptedFrames; currentWords = ""
-                committed = text
                 request?.endAudio(); task = nil
                 beginRequest()
             }
@@ -134,8 +230,12 @@ private actor AppleCaptionEngine {
     }
     func currentResult(final: Bool = false) throws -> CaptionResult {
         if let failure { throw CaptionError.message(failure) }
-        let pending = currentWords.isEmpty ? [] : [RecognitionLine(id: "apple-\(completedLines.count)", text: currentWords, start: Double(segmentStart) / 16000, end: Double(acceptedFrames) / 16000, complete: final)]
-        return CaptionResult(text: text, decodeSeconds: 0, lines: completedLines + pending)
+        var lines = completedLines
+        if incremental { completedLines = [] }
+        if !currentWords.isEmpty {
+            lines.append(RecognitionLine(id: "apple-\(segment)", text: currentWords, start: Double(segmentStart) / 16000, end: Double(acceptedFrames) / 16000, complete: final))
+        }
+        return CaptionResult(text: incremental ? "" : lines.map(\.text).filter { !$0.isEmpty }.joined(separator: "\n"), decodeSeconds: 0, lines: lines)
     }
     func accept(_ samples: [Float], final: Bool) async throws -> CaptionResult {
         if let failure { throw CaptionError.message(failure) }
@@ -165,5 +265,6 @@ private actor AppleCaptionEngine {
     func cancel() {
         generation = UUID()
         task?.cancel(); task = nil; request = nil
+        completedLines = []; currentWords = ""
     }
 }

@@ -25,12 +25,16 @@ actor AudioExporter {
 }
 
 struct CopyTextButton: View {
-    let text: String
+    let readText: () -> String
     @State private var copied = false
     @State private var reset: Task<Void, Never>?
+
+    init(text: String) { readText = { text } }
+    init(readText: @escaping () -> String) { self.readText = readText }
+
     var body: some View {
         Button {
-            UIPasteboard.general.string = text; copied = true; reset?.cancel()
+            UIPasteboard.general.string = readText(); copied = true; reset?.cancel()
             reset = Task { try? await Task.sleep(nanoseconds: 1_500_000_000); if !Task.isCancelled { copied = false } }
         } label: { Image(systemName: copied ? "checkmark" : "doc.on.doc") }
             .accessibilityLabel(copied ? "Copied" : "Copy transcript")

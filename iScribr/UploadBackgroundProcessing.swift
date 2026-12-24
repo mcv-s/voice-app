@@ -11,6 +11,7 @@ final class UploadBackgroundProcessing {
     private var submission: Task<Void, Never>?
     private var fallback: UIBackgroundTaskIdentifier = .invalid
     private var expiration: (() -> Void)?
+    private var reportedFile: String?
     private var identifier: String { (Bundle.main.bundleIdentifier ?? "com.iscribr.app") + ".transcription.queue" }
     private(set) var message = ""
     var hasExecution: Bool { task != nil || fallback != .invalid }
@@ -62,10 +63,15 @@ final class UploadBackgroundProcessing {
     }
     func report(file: String, fraction: Double, completed: Int, remaining: Int) {
         if #available(iOS 26.0, *), let continued = task as? BGContinuedProcessingTask {
-            continued.progress.totalUnitCount = max(continued.progress.totalUnitCount, Int64(max(1, completed + remaining) * 1000))
+            let total = Int64(max(1, completed + remaining) * 1000)
+            if total > continued.progress.totalUnitCount { continued.progress.totalUnitCount = total }
             let units = Int64(completed * 1000) + Int64(max(0, min(1, fraction)) * 1000)
-            continued.progress.completedUnitCount = max(continued.progress.completedUnitCount, min(units, continued.progress.totalUnitCount))
-            continued.updateTitle("Transcribing in iScribr", subtitle: file)
+            let progress = min(units, continued.progress.totalUnitCount)
+            if progress > continued.progress.completedUnitCount { continued.progress.completedUnitCount = progress }
+            if reportedFile != file {
+                continued.updateTitle("Transcribing in iScribr", subtitle: file)
+                reportedFile = file
+            }
         }
     }
     func finish(success: Bool) {
@@ -74,7 +80,7 @@ final class UploadBackgroundProcessing {
             task.setTaskCompleted(success: success)
         } else if requested { BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier) }
         submission?.cancel(); submission = nil
-        task = nil; requested = false
+        task = nil; requested = false; reportedFile = nil
         if fallback != .invalid { UIApplication.shared.endBackgroundTask(fallback); fallback = .invalid }
     }
     private func limitedTime() {

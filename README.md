@@ -61,7 +61,7 @@ Recommended setup:
 | Live correction | Whisper Base English Q5 | 59.7 MB |
 | Titles and summaries | SmolLM2 360M Instruct Q4 | 270.6 MB |
 
-Only download choices you want. Downloads show retained sizes, support cancellation, verify every file against a pinned SHA-256 or CRC32C, and become installed atomically. Partial files never count as installed. Models are excluded from backups, removable, and released from memory when their job ends. No speech weights are bundled. FastConformer Transducer is the default recommendation, chosen in setup rather than automatically downloaded; Zipformer is an optional removable download. The previous optional full-size Whisper Base download is migrated without duplicating it.
+Downloads show retained sizes, support cancellation, verify every file against a pinned SHA-256 or CRC32C, and become installed atomically. Partial files never count as installed. Models are excluded from backups, removable, and released from memory when their job ends. No speech weights are bundled. On iPhone and iPad, setup automatically downloads FastConformer Transducer for live recording. Zipformer Kroko is the initial file transcription choice. The previous optional full-size Whisper Base download is migrated without duplicating it.
 
 Other implemented choices include Zipformer Kroko, FastConformer CTC/transducer, Nemotron streaming, Parakeet EOU 120M, Parakeet CTC 110M, Parakeet TDT v2/v3/Redux, SenseVoice, Qwen3-ASR 0.6B, Whisper Tiny/Base/Small/Medium/Turbo, and Distil-Whisper Small. Batch engines can transcribe uploads or reprocess saved recordings. The catalog includes downloadable speech choices (including removable Zipformer), three local language models, an optional speaker-identification model, and system Apple Speech. No model weights are bundled. Automatic titles and automatic summaries are separate switches in Settings → Beta, both off. The shared selected language model is independent of these switches. Speaker detection is disabled by default and downloads when enabled in Transcription settings. Speaker colors currently require Moonshine and the optional speaker assets.
 
@@ -87,11 +87,11 @@ The source directory, Xcode project, shared scheme, and built app use `iScribr`.
 
 ## TestFlight release preparation
 
-The iOS-only candidate is **0.6.0 (18)** for `com.iscribr.app`, with a matching recording widget. The native macOS project is outside this release. Run `bash scripts/archive-testflight.sh` to install the reviewed native-runtime privacy manifests, create a signed Release archive, validate it locally, and export an App Store Connect IPA. This command does not upload or submit the build. Apple signing requires the configured team's authorized Xcode account.
+See [build.md](build.md) for the current iPhone and iPad release, TestFlight fields, build numbering, and verification. Run `bash scripts/archive-testflight.sh` to install the reviewed native-runtime privacy manifests, create a signed Release archive, validate it locally, and export an App Store Connect IPA. Upload and review are handled in App Store Connect. Apple signing requires the configured team's authorized Xcode account.
 
 For an already exported build, run `python3 scripts/validate-testflight.py build/testflight/export/iScribr.ipa`. Run outside a restrictive sandbox so macOS can access its certificate trust store. The check verifies signatures, App Store provisioning, app/extension version consistency, required privacy declarations, permissions, bundled licenses, and exclusion of test launch arguments and model fixtures. This is local validation; Apple upload processing and Beta App Review remain separate checks.
 
-Submission copy and the remaining release gates are in `Release/`. Privacy and support pages are prepared for hosting; use their real public HTTPS URLs in App Store Connect before external beta review. No credentials or private review contact phone numbers are stored in the repository.
+Paste-ready copies of the TestFlight fields and the privacy and support pages are in `Release/`. Confirm the public HTTPS URLs and review contact in App Store Connect before external beta review.
 
 ## Fresh checkout
 
@@ -102,6 +102,7 @@ This workspace already contains the ignored native frameworks. To reproduce them
 ./scripts/setup-whisper.sh
 ./scripts/setup-moonshine.sh
 ./scripts/setup-llama.sh
+./scripts/setup-crispasr.sh
 open iScribr.xcodeproj
 ```
 

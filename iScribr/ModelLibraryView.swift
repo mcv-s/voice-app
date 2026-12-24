@@ -4,14 +4,15 @@ struct ModelLibraryView: View {
     @EnvironmentObject private var store: VoiceStore
     @ObservedObject var library: ModelLibrary
     @ObservedObject var notesAI: NotesAISettings
-    @AppStorage("modelLibrarySort") private var sort = ModelLibrarySort.downloaded
+    @AppStorage("modelLibrarySort") private var sort = ModelLibrarySort.speed
     @State private var showingBenchmarks = false
+    @State private var pendingSelection: CaptionModel?
+    var uploadSelection: Binding<CaptionModel>?
     var titlesAndSummaries = false
-    var liveModelsOnly = false
+    var showsTitlesAndSummariesLink = true
 
     var body: some View {
         let models = titlesAndSummaries ? CaptionModel.notesModels : CaptionModel.speechModels
-        let visible = liveModelsOnly ? models.filter(\.isLive) : models
         List {
             if titlesAndSummaries {
                 Section {
@@ -20,13 +21,21 @@ struct ModelLibraryView: View {
                 }
             }
             if !titlesAndSummaries { Section { ModelRatingsBanner() } }
-            ModelLibraryRows(models: visible, sort: titlesAndSummaries ? .downloaded : sort, selected: store.isSelected, row: row)
-            if !titlesAndSummaries && !liveModelsOnly {
+            ModelLibraryRows(models: models, sort: titlesAndSummaries ? nil : sort, selected: isSelected, row: row)
+            if !titlesAndSummaries && showsTitlesAndSummariesLink {
                 Section {
                     NavigationLink {
                         ModelLibraryView(library: library, notesAI: notesAI, titlesAndSummaries: true)
                     } label: {
                         Label("Titles & summaries", systemImage: "sparkles")
+                            .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                    }
+                }
+                Section {
+                    NavigationLink {
+                        LinkedModelView(library: library)
+                    } label: {
+                        Label("Add your own model", systemImage: "link.badge.plus")
                             .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                     }
                 }
@@ -48,16 +57,21 @@ struct ModelLibraryView: View {
         .sheet(isPresented: $showingBenchmarks) {
             NavigationStack { ModelBenchmarkInfo() }
         }
-        .alert("Model", isPresented: Binding(get: { library.issue != nil }, set: { if !$0 { library.issue = nil } })) {
-            Button("OK") { library.issue = nil }
-        } message: { Text(library.issue ?? "") }
+        .modifier(ModelSelectionAlert(library: library, pendingSelection: $pendingSelection))
+    }
+
+    private func isSelected(_ model: CaptionModel) -> Bool {
+        if let uploadSelection {
+            return uploadSelection.wrappedValue == model && ModelCatalog.installed(model)
+        }
+        return store.isSelected(model)
     }
 
     private func row(_ model: CaptionModel) -> some View {
         VStack(spacing: 4) {
             HStack(spacing: 12) {
                 NavigationLink {
-                    ModelDetailView(model: model, library: library, notesAI: notesAI)
+                    ModelDetailView(model: model, library: library, notesAI: notesAI, uploadSelection: uploadSelection)
                 } label: {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(model.title).font(.headline.bold()).foregroundStyle(.primary)
@@ -66,9 +80,8 @@ struct ModelLibraryView: View {
                     .font(.caption).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
                 }
-                ModelAction(library: library, model: model, selected: store.isSelected(model)) {
-                    if !ModelCatalog.installed(model) { library.download(model) }
-                    else { store.selectModel(model) }
+                ModelAction(library: library, model: model, selected: isSelected(model)) {
+                    useOrDownload(model, store: store, library: library, pendingSelection: $pendingSelection, uploadSelection: uploadSelection)
                 }
             }
             ModelDownloadState(library: library, model: model)
@@ -77,15 +90,18 @@ struct ModelLibraryView: View {
 }
 
 struct ModelDetailView: View {
+    @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var store: VoiceStore
     let model: CaptionModel
     @ObservedObject var library: ModelLibrary
     @ObservedObject var notesAI: NotesAISettings
+    @State private var pendingSelection: CaptionModel?
+
+    var uploadSelection: Binding<CaptionModel>?
 
     private func actionTitle(installed: Bool, selected: Bool) -> String {
         if selected { return "Using Model" }
         if !installed { return "Download Model" }
-        if !AppLayout.isDesktop && !model.isLive && !model.isNotesAI { return "Use for uploads" }
         return "Use model"
     }
 
@@ -95,7 +111,7 @@ struct ModelDetailView: View {
                 Text(model.title).font(.title2.bold())
                 Text(model.transcriptionDescription)
                 Link(destination: model.spec?.source ?? CaptionModel.appleSpeechSource) {
-                    Label("Source & license", systemImage: "c.circle")
+                    Label(model.isLinked ? "Download source" : "Source & license", systemImage: model.isLinked ? "link" : "c.circle")
                 }
                 if !model.isNotesAI && model != .speakers {
                     ModelScoreDetail(model: model)
@@ -110,10 +126,14 @@ struct ModelDetailView: View {
             Section {
                 if model != .speakers {
                     let installed = ModelCatalog.installed(model)
-                    let selected = store.isSelected(model)
+                    let selected = installed && (uploadSelection.map { $0.wrappedValue == model } ?? store.isSelected(model))
                     Button {
-                        if !installed { library.download(model) }
-                        else { store.selectModel(model) }
+                        if installed, let uploadSelection {
+                            uploadSelection.wrappedValue = model
+                            dismiss()
+                            return
+                        }
+                        useOrDownload(model, store: store, library: library, pendingSelection: $pendingSelection, uploadSelection: uploadSelection)
                     } label: {
                         HStack {
                             Text(actionTitle(installed: installed, selected: selected))
@@ -138,8 +158,49 @@ struct ModelDetailView: View {
             }
         }
         .scrollContentBackground(.hidden).background(VoiceTheme.background).desktopReadingWidth(820).appPageTitle("Model")
-        .alert("Model", isPresented: Binding(get: { library.issue != nil }, set: { if !$0 { library.issue = nil } })) {
-            Button("OK") { library.issue = nil }
-        } message: { Text(library.issue ?? "") }
+        .modifier(ModelSelectionAlert(library: library, pendingSelection: $pendingSelection))
+    }
+}
+
+@MainActor
+private func useOrDownload(_ model: CaptionModel, store: VoiceStore, library: ModelLibrary, pendingSelection: Binding<CaptionModel?>, uploadSelection: Binding<CaptionModel>?) {
+    if !ModelCatalog.installed(model) {
+        library.download(model)
+    } else if let uploadSelection {
+        if uploadSelection.wrappedValue != model { uploadSelection.wrappedValue = model }
+    } else if !store.isSelected(model) {
+        if !AppLayout.isDesktop && model.isSpeechModel && !model.isLive && !model.isFileOnly {
+            pendingSelection.wrappedValue = model
+        } else {
+            store.selectModel(model)
+        }
+    }
+}
+
+private struct ModelSelectionAlert: ViewModifier {
+    @EnvironmentObject private var store: VoiceStore
+    @ObservedObject var library: ModelLibrary
+    @Binding var pendingSelection: CaptionModel?
+
+    func body(content: Content) -> some View {
+        let presented = Binding(
+            get: { pendingSelection != nil || library.issue != nil },
+            set: { if !$0 { pendingSelection = nil; library.issue = nil } }
+        )
+        let selection = pendingSelection
+        return content.alert(selection.map { "Use \($0.title)?" } ?? "Model", isPresented: presented) {
+            if let selection {
+                Button("Use model") { store.selectModel(selection) }
+                Button("Cancel", role: .cancel) {}
+            } else {
+                Button("OK") { library.issue = nil }
+            }
+        } message: {
+            if selection != nil {
+                Text("This model is designed for uploaded files. Live captions can take longer to appear.")
+            } else {
+                Text(library.issue ?? "")
+            }
+        }
     }
 }

@@ -1,17 +1,21 @@
 import SwiftUI
 
 private let green = VoiceTheme.accent
-private enum VoicePage: Hashable { case recording, transcript(UUID), export(UUID) }
+private enum VoicePage: Hashable { case recording, transcript(UUID), export(UUID), recentlyDeleted }
 
 struct ContentView: View {
     @EnvironmentObject private var store: VoiceStore
     @AppStorage("setupComplete") private var setupComplete = false
+    @AppStorage("whatsNewCompletedBuild") private var completedRelease = 0
     @State private var undoPrompt = false
+    @State private var undoUpload = false
     @State private var tab = AppLayout.isDesktop ? 3 : 0
     @State private var path: [VoicePage] = []
     @State private var captionPath: [VoicePage] = []
     @State private var incomingFiles: [URL] = []
     @State private var fileOpenTask: Task<Void, Never>?
+    private var showsWhatsNew: Bool { setupComplete && completedRelease < WhatsNewView.releaseBuild }
+
     var body: some View {
         Group {
             if AppLayout.isDesktop {
@@ -42,20 +46,70 @@ struct ContentView: View {
                 if url.host == "shared" { tab = 3; Task { await store.uploads.receiveSharedImports() } }
             }
         }.onReceive(store.uploads.$requestUploads.receive(on: DispatchQueue.main)) { requested in
-            if requested { tab = 3; setupComplete = true; store.uploads.requestUploads = false }
+            if requested { tab = 3; completeSetup(); store.uploads.requestUploads = false }
         }.task { await store.uploads.receiveSharedImports() }.tint(green).background(VoiceTheme.background.ignoresSafeArea())
             .toolbarBackground(VoiceTheme.background, for: .tabBar, .navigationBar)
-            .fullScreenCover(isPresented: Binding(get: { !AppLayout.isDesktop && !setupComplete }, set: { _ in })) { SetupFlow().tint(green) }
+            .fullScreenCover(isPresented: Binding(get: {
+                !AppLayout.isDesktop && (!setupComplete || showsWhatsNew)
+            }, set: { _ in })) {
+                if !setupComplete {
+                    SetupFlow(library: store.models, prepareRecordingModel: prepareRecordingModel, finish: completeSetup)
+                        .tint(green)
+                } else if showsWhatsNew {
+                    WhatsNewView { completedRelease = WhatsNewView.releaseBuild }
+                        .interactiveDismissDisabled()
+                }
+            }
             .background(NonTextKeyboardGuard().frame(width: 0, height: 0))
-            .background(ShakeToUndo { if !store.deletedRecordings.isEmpty { undoPrompt = true } }.frame(width: 0, height: 0))
-            .alert("Undo delete?", isPresented: $undoPrompt) { Button("Restore recording") { store.undoDelete() }; Button("Cancel", role: .cancel) {} } message: { Text("Restore the last deleted recording and its audio.") }
-            .alert("Transcription", isPresented: Binding(get: { store.error != nil }, set: { if !$0 { store.error = nil } })) {
+            .background(ShakeToUndo {
+                guard UIApplication.shared.applicationSupportsShakeToEdit else { return }
+                store.expireRecentlyDeleted()
+                let recordingDate = store.deletedRecordings.first?.deletedAt
+                let uploadDate = store.uploads.lastUploadDeletionDate
+                guard recordingDate != nil || uploadDate != nil else { return }
+                undoUpload = (uploadDate ?? .distantPast) > (recordingDate ?? .distantPast)
+                undoPrompt = true
+            }.frame(width: 0, height: 0))
+            .alert("Undo delete?", isPresented: $undoPrompt) {
+                Button("Undo") { if undoUpload { store.uploads.undoDelete() } else { store.undoDelete() } }
+                Button("Cancel", role: .cancel) {}
+            } message: { Text("Restore the last deletion from Recently Deleted.") }
+            .alert("Keep this recording?", isPresented: Binding(get: {
+                store.recordingAwaitingDecisionID != nil
+            }, set: { _ in }), presenting: store.recordingAwaitingDecisionID) { id in
+                Button("Keep") { store.finishRecordingDecision(id, keep: true) }
+                Button("Delete", role: .destructive) {
+                    store.finishRecordingDecision(id, keep: false)
+                    if path.last == .recording { path.removeLast() }
+                }
+            } message: { _ in
+                Text("Deleted recordings move to Recently Deleted.")
+            }
+            .alert("Transcription", isPresented: Binding(get: {
+                store.error != nil && store.recordingAwaitingDecisionID == nil
+            }, set: { if !$0 { store.error = nil } })) {
                 Button("OK") { store.error = nil }
             } message: { Text(store.error ?? "") }
     }
+    private func prepareRecordingModel() {
+        guard !AppLayout.isDesktop else { return }
+        let model = CaptionModel.fastConformer
+        if store.selectedModel != model { store.selectedModel = model }
+        if !ModelCatalog.installed(model), !store.models.isPending(model) {
+            store.models.issue = nil
+            store.models.download(model)
+        }
+    }
+    private func completeSetup() {
+        guard !setupComplete else { return }
+        prepareRecordingModel()
+        // Finishing or bypassing first-run setup establishes the current release.
+        completedRelease = max(completedRelease, WhatsNewView.releaseBuild)
+        setupComplete = true
+    }
     private func openDocument(_ url: URL) {
         tab = 3
-        setupComplete = true
+        completeSetup()
         incomingFiles.append(url)
         guard fileOpenTask == nil else { return }
         fileOpenTask = Task {
@@ -70,18 +124,38 @@ struct ContentView: View {
         }
     }
 
+    @ToolbarContentBuilder
+    private var listeningToolbar: some ToolbarContent {
+        ToolbarItemGroup(placement: .navigationBarTrailing) {
+            ListeningModeButton()
+            NavigationLink { TranscriptionSettingsPage() } label: { Image(systemName: "ellipsis") }
+                .accessibilityLabel("Transcription settings")
+        }
+    }
+
     private func page(notes: Bool) -> some View {
         NavigationStack(path: notes ? $path : $captionPath) {
             Group { if notes { notesList } else { CaptionsPanel(saveAudio: true) } }.background(VoiceTheme.background)
                 .navigationTitle(notes ? "Recordings" : "Record").navigationBarTitleDisplayMode(.inline)
                 .toolbar {
+                    if notes {
+                        ToolbarItem(placement: .navigationBarTrailing) {
+                            Menu {
+                                Button { path.append(.recentlyDeleted) } label: {
+                                    Label("Recently Deleted", systemImage: "trash")
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis").accessibilityLabel("Recording options")
+                            }
+                        }
+                    }
                     if !notes {
                         ToolbarItem(placement: .navigationBarLeading) { NavigationLink { AppearancePage() } label: { Image(systemName: "paintbrush") }.accessibilityLabel("Appearance") }
-                        ToolbarItem(placement: .navigationBarTrailing) { NavigationLink { TranscriptionSettingsPage() } label: { Image(systemName: "ellipsis") }.accessibilityLabel("Transcription settings") }
+                        listeningToolbar
                     }
                     if !notes && (!store.text.isEmpty || store.activeRecordingID != nil) {
                         ToolbarItemGroup(placement: .navigationBarTrailing) {
-                            CopyTextButton(text: store.text)
+                            CopyTextButton(readText: store.copyableCaptionText)
                             if let item = store.recordings.first(where: { $0.id == (store.activeRecordingID ?? store.lastSavedID) }) {
                                 TranscriptExportMenu(transcript: item, audio: store.audioURL(for: item))
                             }
@@ -92,9 +166,12 @@ struct ContentView: View {
                     switch page {
                     case .recording:
                         CaptionsPanel(saveAudio: true).navigationTitle("Recording").navigationBarTitleDisplayMode(.inline)
+                            .toolbar { listeningToolbar }
                             .navigationBarBackButtonHidden(store.recording || store.busy)
                             .onChange(of: store.busy) { busy in
-                                if !busy, !store.recording, let id = store.lastSavedID { path = [.transcript(id)] }
+                                guard !busy, !store.recording, path.last == .recording else { return }
+                                if let id = store.lastSavedID { path = [.transcript(id)] }
+                                else if store.recordingAwaitingDecisionID == nil { path.removeLast() }
                             }
                             .onChange(of: store.lastSavedID) { id in
                                 if let id, !store.recording { path = [.transcript(id)] }
@@ -102,6 +179,7 @@ struct ContentView: View {
                     case .transcript(let id): TranscriptPage(id: id)
                     case .export(let id):
                         if let item = store.recordings.first(where: { $0.id == id }) { ExportPage(transcript: item, audio: store.audioURL(for: item)) }
+                    case .recentlyDeleted: RecentlyDeletedFilesPage(uploads: store.uploads)
                     }
                 }
         }
@@ -118,14 +196,8 @@ struct ContentView: View {
                 }
                 ForEach(store.recordings) { item in
                     Button { path.append(.transcript(item.id)) } label: {
-                        HStack(spacing: 14) {
-                            Image(systemName: item.audioFile == nil ? "doc.text" : "waveform").font(.title2).foregroundColor(green)
-                                .frame(width: 42, height: 48)
-                            VStack(alignment: .leading, spacing: 7) {
-                                Text(item.title).font(.headline).foregroundColor(.primary).lineLimit(2)
-                                Text(item.date.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundColor(.secondary)
-                                Text(item.audioFile == nil ? "Text only" : "Audio · \(timeLabel(item.duration))").font(.caption).foregroundColor(.secondary)
-                            }
+                        HStack {
+                            RecordingRow(item: item)
                             Spacer()
                             Image(systemName: "chevron.right").font(.caption).foregroundColor(.secondary)
                         }.padding(.vertical, 8).contentShape(Rectangle())
@@ -139,21 +211,189 @@ struct ContentView: View {
                 }
             }.listStyle(.plain).scrollContentBackground(.hidden)
             VStack(spacing: 10) {
-                if !store.deletedRecordings.isEmpty { Button { store.undoDelete() } label: { Label("Undo delete", systemImage: "arrow.uturn.backward") }.font(.subheadline) }
                 if store.refiningID != nil { Label(store.refinementStatus, systemImage: "sparkles").font(.caption).foregroundColor(.secondary) }
                 Button {
                     Task {
+                        path.append(.recording)
                         await store.start(saveAudio: true)
-                        if store.recording { path.append(.recording) }
-                        else if let id = store.lastSavedID { path.append(.transcript(id)) }
+                        if !store.recording, path.last == .recording { path.removeLast() }
                     }
                 } label: {
                     Label(store.busy ? "Preparing…" : "Record", systemImage: "mic.fill")
                         .font(.headline).frame(maxWidth: .infinity).padding(20)
                         .foregroundColor(.white).background(VoiceTheme.button, in: RoundedRectangle(cornerRadius: 16)).contentShape(Rectangle())
-                }.disabled(store.busy || store.recording)
+                }.disabled(store.busy || store.recording || store.recordingAwaitingDecisionID != nil)
             }.padding(18)
         }
+    }
+}
+
+private struct RecordingRow: View {
+    let item: Transcript
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Image(systemName: item.audioFile == nil ? "doc.text" : "waveform").font(.title2).foregroundColor(green)
+                .frame(width: 42, height: 48)
+            VStack(alignment: .leading, spacing: 7) {
+                Text(item.title).font(.headline).foregroundColor(.primary).lineLimit(2)
+                Text(item.date.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundColor(.secondary)
+                Text(item.audioFile == nil ? "Text only" : "Audio · \(timeLabel(item.duration))").font(.caption).foregroundColor(.secondary)
+            }
+        }
+    }
+}
+
+struct RecentlyDeletedFilesPage: View {
+    @EnvironmentObject private var store: VoiceStore
+    @ObservedObject var uploads: UploadQueue
+    @State private var selecting = false
+    @State private var selected: Set<Item.ID> = []
+    @State private var pendingDeletion: Set<Item.ID> = []
+    @State private var confirmClear = false
+
+    private enum Item: Identifiable {
+        enum ID: Hashable { case recording(UUID), upload(UUID) }
+        case recording(Transcript), upload(UploadJob)
+
+        var id: ID {
+            switch self {
+            case .recording(let item): return .recording(item.id)
+            case .upload(let item): return .upload(item.id)
+            }
+        }
+        var deletedAt: Date? {
+            switch self {
+            case .recording(let item): return item.deletedAt
+            case .upload(let item): return item.deletedAt
+            }
+        }
+    }
+
+    private var items: [Item] {
+        (store.deletedRecordings.map(Item.recording) + uploads.deletedUploads.map(Item.upload))
+            .sorted { ($0.deletedAt ?? .distantPast) > ($1.deletedAt ?? .distantPast) }
+    }
+
+    var body: some View {
+        let items = items
+        let availableIDs = Set(items.map(\.id))
+        VStack(spacing: 0) {
+            List {
+                Section {
+                    if items.isEmpty { Text("No recently deleted files").foregroundStyle(.secondary) }
+                    ForEach(items) { item in
+                        if selecting {
+                            Button {
+                                if !selected.insert(item.id).inserted { selected.remove(item.id) }
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: selected.contains(item.id) ? "checkmark.circle.fill" : "circle")
+                                        .font(.title2).foregroundStyle(green)
+                                    row(item)
+                                }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                            }.buttonStyle(.plain).accessibilityAddTraits(selected.contains(item.id) ? [.isSelected] : [])
+                        } else {
+                            row(item)
+                                .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                                .contextMenu { restoreButton([item.id]) }
+                                .swipeActions(allowsFullSwipe: false) { restoreButton([item.id]).tint(green) }
+                        }
+                    }
+                } footer: {
+                    if !items.isEmpty { Text("Files are permanently deleted after 30 days.") }
+                }
+            }.listStyle(.plain).scrollContentBackground(.hidden)
+            if selecting && !items.isEmpty {
+                HStack {
+                    Text("\(selected.count) selected").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    restoreButton(selected).disabled(selected.isEmpty)
+                    Button(role: .destructive) { confirmDeletion(selected) } label: {
+                        Image(systemName: "trash").accessibilityLabel("Permanently delete selected files")
+                    }.tint(.red).disabled(selected.isEmpty)
+                }.padding()
+            }
+        }
+        .background(VoiceTheme.background)
+        .navigationTitle("Recently Deleted").navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
+                if !items.isEmpty {
+                    Button(selecting ? "Done" : "Select") { selecting.toggle(); selected = [] }
+                }
+                Menu {
+                    if selecting { Button("Select All") { selected = availableIDs } }
+                    Button(role: .destructive) { confirmDeletion(availableIDs) } label: {
+                        Label("Delete All", systemImage: "trash")
+                    }.disabled(items.isEmpty)
+                } label: {
+                    Image(systemName: "ellipsis").accessibilityLabel("Recently Deleted options")
+                }
+            }
+        }
+        .onChange(of: availableIDs) { ids in
+            selected.formIntersection(ids)
+            if ids.isEmpty { selecting = false }
+        }
+        .onAppear { store.expireRecentlyDeleted() }
+        .alert("Permanently delete \(pendingDeletion.count) file(s)?", isPresented: $confirmClear) {
+            Button("Delete", role: .destructive) {
+                let (recordingIDs, uploadIDs) = split(pendingDeletion)
+                store.clearDeletedRecordings(recordingIDs)
+                uploads.clearDeletedUploads(uploadIDs)
+                pendingDeletion = []
+            }
+            Button("Cancel", role: .cancel) { pendingDeletion = [] }
+        } message: {
+            Text("This removes the selected files and their transcripts from Recently Deleted.")
+        }
+        .alert("Recently Deleted", isPresented: Binding(get: { uploads.issue != nil }, set: { if !$0 { uploads.issue = nil } })) {
+            Button("OK") { uploads.issue = nil }
+        } message: { Text(uploads.issue ?? "") }
+    }
+
+    @ViewBuilder private func row(_ item: Item) -> some View {
+        switch item {
+        case .recording(let recording):
+            RecordingRow(item: recording).padding(.vertical, 8)
+        case .upload(let upload):
+            Label {
+                VStack(alignment: .leading, spacing: 7) {
+                    Text(upload.name).font(.headline).lineLimit(2)
+                    Text("Upload").font(.caption).foregroundStyle(.secondary)
+                }
+            } icon: {
+                Image(systemName: "doc").font(.title2).foregroundStyle(green).frame(width: 42, height: 48)
+            }.padding(.vertical, 8)
+        }
+    }
+
+    private func confirmDeletion(_ ids: Set<Item.ID>) {
+        pendingDeletion = ids
+        confirmClear = true
+    }
+
+    private func restoreButton(_ ids: Set<Item.ID>) -> some View {
+        Button {
+            let (recordingIDs, uploadIDs) = split(ids)
+            store.restoreDeletedRecordings(recordingIDs)
+            uploads.restoreDeletedUploads(uploadIDs)
+        } label: {
+            Label("Restore", systemImage: "arrow.uturn.backward")
+        }
+    }
+
+    private func split(_ ids: Set<Item.ID>) -> (recordings: Set<UUID>, uploads: Set<UUID>) {
+        var recordings = Set<UUID>()
+        var uploads = Set<UUID>()
+        for id in ids {
+            switch id {
+            case .recording(let id): recordings.insert(id)
+            case .upload(let id): uploads.insert(id)
+            }
+        }
+        return (recordings, uploads)
     }
 }
 
@@ -176,42 +416,43 @@ struct CaptionsPanel: View {
                     } else {
                         LazyVStack(alignment: .leading, spacing: 18) {
                             ForEach(store.captionBlocks) { block in
-                                StableCaptionParagraph(block: block, size: AppLayout.isDesktop ? min(captionSize, 32) : captionSize)
+                                StableCaptionParagraph(block: block,
+                                                       size: AppLayout.isDesktop ? min(captionSize, 32) : captionSize,
+                                                       family: family, bold: bold, italic: italic)
+                                    .equatable()
                             }
                         }.padding(20).transaction { $0.animation = nil }
                     }
                     Color.clear.frame(height: 1).id("end")
                 }.background(VoiceTheme.surface, in: RoundedRectangle(cornerRadius: 16))
+                    .overlay {
+                        if store.preparingLiveCaptions {
+                            VoiceTheme.surface.clipShape(RoundedRectangle(cornerRadius: 16))
+                            ProgressView().accessibilityLabel("Preparing live transcription")
+                        }
+                    }
                     .onChange(of: store.captionScrollVersion) { _ in proxy.scrollTo("end", anchor: .bottom) }
             }
-            HStack(spacing: 12) {
-                Text(store.status).font(.caption).foregroundColor(.secondary).lineLimit(1)
-
-                Spacer(minLength: 0)
-                MicrophoneLevel(level: store.level, active: store.recording && !store.paused && !store.muted, hint: store.microphoneHint)
-                Text(timeLabel(store.elapsed)).font(.caption.monospacedDigit())
-            }
-            if store.recording && !store.paused && !store.muted && store.microphoneHint != "Microphone active" {
-                Text(store.microphoneHint).font(.caption).foregroundColor(.secondary).frame(maxWidth: .infinity, alignment: .leading)
-            }
+            RecordingMeterView(meter: store.recordingMeter, status: store.status,
+                               active: store.recording && !store.paused && !store.muted)
             if !store.refinementStatus.isEmpty && !store.recording {
                 Text(store.refinementStatus).font(.caption).foregroundColor(.secondary)
             }
-            if store.captionBlocks.contains(where: { $0.id.hasPrefix("catchup-") }) {
+            if store.captionsSkipped {
                 Text("Some live captions were skipped while processing caught up. The full audio is saved.").font(.caption).foregroundColor(.secondary)
             }
             if store.recording {
                 HStack(spacing: 14) {
                     control(store.paused ? "play.fill" : "pause.fill", label: store.paused ? "Resume recording" : "Pause recording", fill: VoiceTheme.surface, color: green) { store.togglePause() }
                     control(store.muted ? "mic.slash.fill" : "mic.fill", label: store.muted ? "Unmute microphone" : "Mute microphone", fill: store.muted ? Color.red.opacity(0.15) : VoiceTheme.surface, color: store.muted ? .red : green) { store.toggleMute() }
-                    control("stop.fill", label: "Stop recording", fill: VoiceTheme.button, color: .white) { store.stop() }
+                    control("stop.fill", label: "Stop recording", fill: VoiceTheme.button, color: .white) { store.stop(askToKeep: true) }
                 }.frame(maxWidth: AppLayout.isDesktop ? 300 : .infinity)
             } else {
                 Button { Task { await store.start(saveAudio: true) } } label: {
                     HStack { if store.busy { ProgressView().tint(.white) }; Image(systemName: "mic.fill"); Text(store.busy ? (store.status == "Loading captions…" ? "Preparing…" : "Finishing…") : "Record") }
                         .font(AppLayout.isDesktop ? .headline : .title3.bold()).frame(maxWidth: AppLayout.isDesktop ? 220 : .infinity).padding(AppLayout.isDesktop ? 14 : 20)
                         .foregroundColor(.white).background(VoiceTheme.button, in: RoundedRectangle(cornerRadius: 16)).contentShape(Rectangle())
-                }.disabled(store.busy)
+                }.disabled(store.busy || store.recordingAwaitingDecisionID != nil)
             }
 
         }.padding(AppLayout.isDesktop ? 28 : 18)
@@ -221,6 +462,25 @@ struct CaptionsPanel: View {
             .accessibilityLabel(label)
     }
 
+}
+
+private struct RecordingMeterView: View {
+    @ObservedObject var meter: RecordingMeter
+    let status: String
+    let active: Bool
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Text(status).font(.caption).foregroundColor(.secondary).lineLimit(1)
+            Spacer(minLength: 0)
+            MicrophoneLevel(level: meter.reading.level, active: active, hint: meter.reading.hint)
+            Text(timeLabel(Double(meter.reading.seconds))).font(.caption.monospacedDigit())
+        }
+        if active && meter.reading.hint != "Microphone active" {
+            Text(meter.reading.hint).font(.caption).foregroundColor(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
 }
 
 private struct MicrophoneLevel: View {
@@ -392,13 +652,18 @@ private struct CaptionHeightKey: PreferenceKey {
     static var defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
-private struct StableCaptionParagraph: View {
+private struct StableCaptionParagraph: View, Equatable {
     let block: LiveCaptionBlock
     let size: Double
-    @AppStorage("transcriptFont") private var family = "system"
-    @AppStorage("transcriptBold") private var bold = false
-    @AppStorage("transcriptItalic") private var italic = false
+    let family: String
+    let bold: Bool
+    let italic: Bool
     @State private var reservedHeight: CGFloat = 0
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.size == rhs.size && lhs.family == rhs.family && lhs.bold == rhs.bold && lhs.italic == rhs.italic &&
+            lhs.block.text == rhs.block.text && lhs.block.speaker == rhs.block.speaker
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             if let speaker = block.speaker { Text("Speaker \(speaker + 1)").font(.caption.bold()).foregroundColor(VoiceTheme.speaker(speaker)) }
@@ -425,7 +690,7 @@ private struct ICloudSyncSection: View {
             Text(sync.status).font(.footnote).foregroundStyle(.secondary)
             Button("Sync now") { sync.syncNow() }.disabled(sync.syncing)
         } footer: {
-            Text("Files are stored in Files → iCloud Drive → iScribr, including audio and readable Markdown transcripts. Titles, summaries, original text and deleted recordings are kept too. Reinstall with the same Apple Account to restore them. Audio uploads after you stop recording. Downloaded models can be downloaded again.")
+            Text("Files are stored in Files → iCloud Drive → iScribr, including audio, readable Markdown transcripts, titles, summaries, and original text. Recently deleted files are recoverable for 30 days. Reinstall with the same Apple Account to restore synced files. Audio uploads after you stop recording. Downloaded models can be downloaded again.")
         }
     }
 }

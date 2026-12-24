@@ -16,7 +16,7 @@ struct MacSettingsView: View {
 
 private struct MacGeneralSettings: View {
     @ObservedObject var store: MacStore
-    @AppStorage("uploadModel") private var model = CaptionModel.whisperSmall.rawValue
+    @AppStorage("uploadModel") private var model = UploadPreferences.defaultModel.rawValue
     var body: some View {
         Form {
             Section("Transcription") {
@@ -49,9 +49,9 @@ struct MacModelsView: View {
     @ObservedObject private var library: ModelLibrary
     var purpose: MacModelPurpose
     var selection: Binding<CaptionModel>?
-    @AppStorage("uploadModel") private var defaultModel = CaptionModel.whisperSmall.id
+    @AppStorage("uploadModel") private var defaultModel = UploadPreferences.defaultModel.id
     @State private var details: CaptionModel?
-    @AppStorage("modelLibrarySort") private var sort = ModelLibrarySort.downloaded
+    @AppStorage("modelLibrarySort") private var sort = ModelLibrarySort.speed
     @State private var showingBenchmarks = false
 
     init(store: MacStore, purpose: MacModelPurpose, selection: Binding<CaptionModel>? = nil) {
@@ -61,38 +61,38 @@ struct MacModelsView: View {
         self.selection = selection
     }
 
-    private var current: CaptionModel { selection?.wrappedValue ?? CaptionModel(rawValue: defaultModel) ?? .whisperSmall }
+    private var current: CaptionModel { selection?.wrappedValue ?? CaptionModel(rawValue: defaultModel) ?? UploadPreferences.defaultModel }
 
     var body: some View {
         let models = purpose == .titlesAndSummaries ? CaptionModel.notesModels : CaptionModel.speechModels
         List {
-            if purpose == .transcription {
-                Section("Recommended") { ForEach(CaptionModel.recommendedForFiles) { row($0) } }
-                Section("All models") {
-                    ForEach(models.filter { $0.canTranscribeFiles && !CaptionModel.recommendedForFiles.contains($0) }) { row($0) }
-                }
-            } else {
-                if purpose == .titlesAndSummaries {
-                    Section { Label("Beta models for automatic titles and recording summaries on iPhone.", systemImage: "info.circle").font(.callout).foregroundStyle(.secondary) }
-                }
-                if purpose == .library { Section { ModelRatingsBanner() } }
-                ModelLibraryRows(models: models, sort: purpose == .library ? sort : .downloaded,
-                                 selected: { purpose != .titlesAndSummaries && $0 == current }, row: row)
-                if purpose == .library {
-                    Section {
-                        NavigationLink {
-                            MacModelsView(store: store, purpose: .titlesAndSummaries).navigationTitle("Titles & Summaries")
-                        } label: {
-                            Label("Titles & Summaries", systemImage: "sparkles")
-                                .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                        }
+            if purpose == .titlesAndSummaries {
+                Section { Label("Beta models for automatic titles and recording summaries on iPhone.", systemImage: "info.circle").font(.callout).foregroundStyle(.secondary) }
+            }
+            if purpose != .titlesAndSummaries { Section { ModelRatingsBanner() } }
+            ModelLibraryRows(models: models, sort: purpose == .titlesAndSummaries ? nil : sort,
+                             selected: { purpose != .titlesAndSummaries && $0 == current }, row: row)
+            if purpose == .library {
+                Section {
+                    NavigationLink {
+                        MacModelsView(store: store, purpose: .titlesAndSummaries).navigationTitle("Titles & Summaries")
+                    } label: {
+                        Label("Titles & Summaries", systemImage: "sparkles")
+                            .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                     }
-                    Color.clear.frame(height: 22).listRowBackground(Color.clear).accessibilityHidden(true)
                 }
+                Section {
+                    NavigationLink {
+                        LinkedModelView(library: library)
+                    } label: {
+                        Label("Add your own model", systemImage: "link.badge.plus")
+                    }
+                }
+                Color.clear.frame(height: 22).listRowBackground(Color.clear).accessibilityHidden(true)
             }
         }.listStyle(.inset)
             .toolbar {
-                if purpose == .library {
+                if purpose != .titlesAndSummaries {
                     ToolbarItemGroup(placement: .primaryAction) {
                         Button { showingBenchmarks = true } label: { Image(systemName: "info.circle") }
                             .help("About model accuracy and speed")
@@ -109,7 +109,7 @@ struct MacModelsView: View {
                     Text(model.title).font(.title2.bold()).foregroundStyle(.primary)
                     Text(model.transcriptionDescription)
                     Link(destination: model.spec?.source ?? CaptionModel.appleSpeechSource) {
-                        Label("Source & license", systemImage: "c.circle")
+                        Label(model.isLinked ? "Download source" : "Source & license", systemImage: model.isLinked ? "link" : "c.circle")
                     }
                     if !model.isNotesAI {
                         ModelScoreDetail(model: model)
@@ -118,7 +118,10 @@ struct MacModelsView: View {
                                 .foregroundStyle(.secondary)
                         }
                         let installed = ModelCatalog.installed(model)
-                        Button { choose(model) } label: {
+                        Button {
+                            choose(model)
+                            if installed && purpose == .transcription { details = nil }
+                        } label: {
                             HStack {
                                 Text(installed && current == model ? "Using Model" : installed ? "Use model" : "Download Model")
                                 Spacer()
@@ -147,8 +150,7 @@ struct MacModelsView: View {
         VStack(spacing: 4) {
             HStack(spacing: 16) {
                 Button {
-                    if purpose == .transcription { choose(model) }
-                    else { details = model }
+                    details = model
                 } label: {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(model.title).font(.headline.bold()).foregroundStyle(.primary)
@@ -173,7 +175,7 @@ struct MacModelsView: View {
     private func choose(_ model: CaptionModel) {
         guard model.canTranscribeFiles, !library.isPending(model) else { return }
         if !ModelCatalog.installed(model) { library.download(model) }
-        else if let selection { selection.wrappedValue = model }
+        else if let selection { if selection.wrappedValue != model { selection.wrappedValue = model } }
         else { defaultModel = model.id }
     }
 }

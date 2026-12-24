@@ -23,10 +23,10 @@
 
 ## Recommendation sets and defaults
 
-- The Models page groups transcription models by Using, Downloaded, and Not downloaded. Sort each group by published English accuracy where available. Default to Simple ratings with accuracy as 100% minus word error rate and ordinal speed rank among iScribr models with comparable published first-token results. Detailed ratings display word error rate and the published first-token latency. Place model descriptions on the detail page. Keep Titles & summaries on its own page and speaker detection in its beta setting and storage management.
+- The Models page always groups transcription models by Using, Downloaded, and Not downloaded. Default to sorting by Speed and apply the selected Speed or Accuracy sort within each group. Default to Simple ratings with accuracy as 100% minus word error rate and ordinal speed rank among iScribr models with comparable published first-token results. Detailed ratings display word error rate and the published first-token latency. Place model descriptions on the detail page. Keep Titles & summaries on its own page and speaker detection in its beta setting and storage management.
 - iPhone setup recommends FastConformer Transducer and Moonshine Tiny.
-- The upload/file-transcription selector recommends FastConformer Transducer, Whisper Small, Whisper Large, and Moonshine Tiny.
-- Whisper Small is the default model for file transcription. Preserve an explicit later user model choice.
+- The upload transcription selector uses the same speech model library, grouping, and sorting as the Models page. Its Using group reflects the upload selection.
+- Zipformer Kroko is the initial default for file transcription. Selecting a model for an upload also updates the persistent upload preference. Preserve an explicit later user model choice.
 - Do not conflate file-transcription selection with live-recording or live-correction settings.
 
 ## Platform and upload behavior

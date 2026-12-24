@@ -1227,5 +1227,45 @@
         "checksumType": "sha256"
       }
     ]
+  },
+  {
+    "id": "cohereTranscribe2",
+    "title": "Cohere Transcribe 2 (2B)",
+    "family": "crispasr",
+    "live": false,
+    "detail": "High-accuracy multilingual transcription for 14 languages.",
+    "featureDim": 0,
+    "source": "https://huggingface.co/CohereLabs/cohere-transcribe-2.0",
+    "license": "Apache-2.0",
+    "files": [
+      {
+        "role": "model",
+        "path": "cohere-transcribe-2-q4_k.gguf",
+        "url": "https://huggingface.co/cstr/cohere-transcribe-2.0-GGUF/resolve/22225efed010d41d55c7b6e188111088fab07be4/cohere-transcribe-2-q4_k.gguf",
+        "size": 1251917792,
+        "checksum": "1d20179c4e6a1025b88be8b688e0fd3889064d81e78ba035c5dc9d1e1a722960",
+        "checksumType": "sha256"
+      }
+    ]
+  },
+  {
+    "id": "cohereTranscribe2Nano",
+    "title": "Cohere Transcribe 2 Nano (450M)",
+    "family": "crispasr",
+    "live": false,
+    "detail": "Smaller multilingual transcription model for 14 languages.",
+    "featureDim": 0,
+    "source": "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano",
+    "license": "Apache-2.0",
+    "files": [
+      {
+        "role": "model",
+        "path": "cohere-transcribe-2-nano-q8_0.gguf",
+        "url": "https://huggingface.co/cstr/cohere-transcribe-2.0-nano-GGUF/resolve/e6ea048e799a67d0d41085ccb48d72f34a6aaecb/cohere-transcribe-2-nano-q8_0.gguf",
+        "size": 504498240,
+        "checksum": "190d17c4cc5eb57cea55d4b8dae41ec1c033c6f7e8a7bd1efcd526d0cc4e9037",
+        "checksumType": "sha256"
+      }
+    ]
   }
 ]

@@ -117,26 +117,7 @@ struct ShareInbox {
     private static func receive(_ provider: NSItemProvider, index: Int, into folder: URL) async throws -> SharedImportFile {
         let media = provider.registeredTypeIdentifiers.first { UTType($0)?.conforms(to: .movie) == true }
             ?? provider.registeredTypeIdentifiers.first { UTType($0)?.conforms(to: .audio) == true }
-        if let type = media {
-            let suggestedName = provider.suggestedName
-            return try await withCheckedThrowingContinuation { continuation in
-                provider.loadFileRepresentation(forTypeIdentifier: type) { url, error in
-                    do {
-                        guard let url else { throw error ?? Failure.unsupported }
-                        let suggested = URL(fileURLWithPath: suggestedName ?? url.lastPathComponent).lastPathComponent
-                        var name = suggested.isEmpty ? "Media" : suggested
-                        if URL(fileURLWithPath: name).pathExtension.isEmpty {
-                            let ext = url.pathExtension.isEmpty ? UTType(type)?.preferredFilenameExtension ?? "bin" : url.pathExtension
-                            name += "." + ext
-                        }
-                        let displayName = name
-                        name = "\(index + 1)-" + name
-                        try FileManager.default.copyItem(at: url, to: folder.appendingPathComponent(name))
-                        continuation.resume(returning: SharedImportFile(filename: name, displayName: displayName))
-                    } catch { continuation.resume(throwing: error) }
-                }
-            }
-        }
+        if let media, let file = try? await receiveFile(provider, type: media, index: index, into: folder) { return file }
         if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
             let url = try await loadURL(provider, type: .fileURL)
             let access = url.startAccessingSecurityScopedResource()
@@ -150,7 +131,30 @@ struct ShareInbox {
             guard ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { throw Failure.unsupported }
             return SharedImportFile(remoteURL: url)
         }
+        if let type = provider.registeredTypeIdentifiers.first(where: { UTType($0)?.conforms(to: .data) == true }) {
+            return try await receiveFile(provider, type: type, index: index, into: folder)
+        }
         throw Failure.unsupported
+    }
+    private static func receiveFile(_ provider: NSItemProvider, type: String, index: Int, into folder: URL) async throws -> SharedImportFile {
+        let suggestedName = provider.suggestedName
+        return try await withCheckedThrowingContinuation { continuation in
+            provider.loadFileRepresentation(forTypeIdentifier: type) { url, error in
+                do {
+                    guard let url else { throw error ?? Failure.unsupported }
+                    let suggested = URL(fileURLWithPath: suggestedName ?? url.lastPathComponent).lastPathComponent
+                    var name = suggested.isEmpty ? "Media" : suggested
+                    if URL(fileURLWithPath: name).pathExtension.isEmpty {
+                        let ext = url.pathExtension.isEmpty ? UTType(type)?.preferredFilenameExtension ?? "bin" : url.pathExtension
+                        name += "." + ext
+                    }
+                    let displayName = name
+                    name = "\(index + 1)-" + name
+                    try FileManager.default.copyItem(at: url, to: folder.appendingPathComponent(name))
+                    continuation.resume(returning: SharedImportFile(filename: name, displayName: displayName))
+                } catch { continuation.resume(throwing: error) }
+            }
+        }
     }
     private static func loadURL(_ provider: NSItemProvider, type: UTType) async throws -> URL {
         try await withCheckedThrowingContinuation { continuation in

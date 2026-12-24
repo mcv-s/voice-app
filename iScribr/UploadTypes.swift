@@ -1,7 +1,7 @@
 import Foundation
 
 enum UploadPreferences {
-    static let defaultModel: CaptionModel = .whisperSmall
+    static let defaultModel: CaptionModel = .zipformerKroko
     static var model: CaptionModel { CaptionModel(rawValue: UserDefaults.standard.string(forKey: "uploadModel") ?? "") ?? defaultModel }
     static func migrateDefault() {
         guard !UserDefaults.standard.bool(forKey: "uploadDefaultWhisperSmallV1") else { return }
@@ -13,10 +13,12 @@ enum UploadPreferences {
 }
 
 enum UploadStatus: String, Codable {
-    case ready, queued, transcribing, complete, failed
+    case ready, queued, transcribing, paused, complete, failed
+    var canPauseOrResume: Bool { self == .queued || self == .transcribing || self == .paused }
     var label: String {
         switch self {
         case .ready: return "Ready to transcribe"
+        case .paused: return "Paused"
         case .queued: return "Queued"
         case .transcribing: return "Transcribing"
         case .complete: return "Ready to review"
@@ -39,6 +41,7 @@ struct UploadJob: Identifiable, Codable {
     var importToken: String?
     var downloadSharedModel: Bool?
     var showSharedUntil: Date?
+    var deletedAt: Date?
 }
 struct FileTranscription: Sendable {
     var text: String
@@ -62,7 +65,7 @@ final class UploadCloudSync {
     private var pending = false
     private var suspended = false
     private var index: URL { directory.appendingPathComponent("icloud-uploads.json") }
-    var restore: (([UploadJob], Set<UUID>) -> Bool)?
+    var restore: (([UploadJob], [UploadJob], Set<UUID>, Set<UUID>) -> Bool)?
     var onError: ((String) -> Void)?
 
     init(directory: URL) {
@@ -91,20 +94,43 @@ final class UploadCloudSync {
             for (items, removed) in [(uploads, false), (deleted.filter { !activeIDs.contains($0.id) }, true)] {
                 for item in items {
                     let previous = entries[item.id]
+                    guard previous?.cleared != true else { continue }
                     if !removed, let previous, previous.payload == nil, !restoring.contains(item.id) { continue }
-                    let data = removed ? nil : try encoder.encode(item.cloudSnapshot)
-                    if let previous, previous.payload == data { continue }
+                    let data = try encoder.encode(item.cloudSnapshot)
+                    let payload = removed ? nil : data
+                    let trashPayload = removed ? data : nil
+                    if let previous, previous.payload == payload, previous.trashPayload == trashPayload { continue }
                     // Explicit undo sees a tombstone locally. An offline edit to a
                     // live job still loses to a deletion it hasn't observed.
                     let restored = previous?.payload == nil ? previous?.modified : previous?.restoredDeletion
                     let modified = max(Date(), (previous?.modified ?? .distantPast).addingTimeInterval(0.001))
-                    entries[item.id] = CloudUploadRevision(id: item.id, file: item.file, payload: data,
-                                                          modified: modified, revision: UUID(), restoredDeletion: restored)
+                    entries[item.id] = CloudUploadRevision(id: item.id, file: item.file, payload: payload,
+                                                          modified: modified, revision: UUID(), restoredDeletion: restored,
+                                                          trashPayload: trashPayload)
                     changed = true
                 }
             }
             if changed { try save(); sync() }
         } catch { onError?("Couldn’t prepare uploads for iCloud: " + error.localizedDescription) }
+    }
+
+    func deletionDate(_ id: UUID) -> Date? {
+        guard let entry = entries[id], entry.payload == nil else { return nil }
+        return entry.modified
+    }
+
+    var clearedUploads: [CloudUploadRevision] { entries.values.filter { $0.cleared == true } }
+
+    func clear(_ uploads: [UploadJob]) throws {
+        let previous = entries
+        for job in uploads {
+            let modified = max(Date(), (entries[job.id]?.modified ?? .distantPast).addingTimeInterval(0.001))
+            entries[job.id] = CloudUploadRevision(id: job.id, file: job.file, payload: nil, modified: modified,
+                                                 revision: UUID(), restoredDeletion: nil, cleared: true)
+        }
+        do { try save() }
+        catch { entries = previous; throw error }
+        sync()
     }
 
     func suspendForReset() async {
@@ -138,17 +164,28 @@ final class UploadCloudSync {
                     guard !self.suspended else { break }
                     var merged: [CloudUploadRevision] = []
                     var jobs: [UploadJob] = []
+                    var trashed: [UploadJob] = []
                     var removed = Set<UUID>()
+                    var cleared = Set<UUID>()
                     for entry in incoming {
                         if let current = self.entries[entry.id], !entry.supersedes(current) { continue }
                         if let payload = entry.payload {
                             let job = try JSONDecoder().decode(UploadJob.self, from: payload)
                             guard job.id == entry.id, job.file == entry.file else { continue }
                             jobs.append(job.cloudSnapshot)
-                        } else { removed.insert(entry.id) }
+                        } else {
+                            if let payload = entry.trashPayload {
+                                var job = try JSONDecoder().decode(UploadJob.self, from: payload)
+                                guard job.id == entry.id, job.file == entry.file else { continue }
+                                job.deletedAt = job.deletedAt ?? entry.modified
+                                trashed.append(job.cloudSnapshot)
+                            }
+                            removed.insert(entry.id)
+                            if entry.cleared == true { cleared.insert(entry.id) }
+                        }
                         merged.append(entry)
                     }
-                    if !merged.isEmpty, self.restore?(jobs, removed) == true {
+                    if !merged.isEmpty, self.restore?(jobs, trashed, removed, cleared) == true {
                         for entry in merged { self.entries[entry.id] = entry }
                         try self.save()
                     }

@@ -1,6 +1,6 @@
 import Foundation
 
-struct Transcript: Identifiable, Codable {
+struct Transcript: Identifiable, Codable, Sendable {
     var id = UUID()
     var date = Date()
     var text: String
@@ -10,6 +10,7 @@ struct Transcript: Identifiable, Codable {
     var summary: String?
     var cues: [TranscriptCue]?
     var unfinished: Bool?
+    var deletedAt: Date?
     var duration: TimeInterval
     var title: String {
         if let generatedTitle, !generatedTitle.isEmpty { return generatedTitle }
@@ -18,6 +19,10 @@ struct Transcript: Identifiable, Codable {
         })
         return words.isEmpty ? "Audio recording" : words.prefix(7).joined(separator: " ")
     }
+}
+
+enum RecentlyDeletedRetention {
+    static let duration: TimeInterval = 30 * 24 * 60 * 60
 }
 
 

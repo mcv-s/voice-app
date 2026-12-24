@@ -23,7 +23,9 @@ final class UploadQueue: ObservableObject {
     private var shareImportWaiters: [CheckedContinuation<Void, Never>] = []
     private var sharedBackgroundTask: BGTask?
     private var queueMutations = 0
-    private var deletedBatches: [[UploadJob]] = []
+    @Published private var deletedBatches: [[UploadJob]] = []
+    var deletedUploads: [UploadJob] { deletedBatches.flatMap { $0 } }
+    var lastUploadDeletionDate: Date? { deletedUploads.compactMap(\.deletedAt).max() }
     @Published private(set) var importing = false
     @Published private(set) var paused = false
     private weak var store: VoiceStore?
@@ -33,7 +35,6 @@ final class UploadQueue: ObservableObject {
     private let background = UploadBackgroundProcessing()
     @Published private(set) var backgroundStatus = ""
     private var completedJobs = 0
-    private let worker = FileTranscriber()
     private lazy var cloud = UploadCloudSync(directory: Self.directory)
     nonisolated static var directory: URL { VoiceStore.directory.appendingPathComponent("Uploads", isDirectory: true) }
     private var manifest: URL { Self.directory.appendingPathComponent("queue.json") }
@@ -48,35 +49,44 @@ final class UploadQueue: ObservableObject {
                 let data = try Data(contentsOf: manifest)
                 if let archive = try? JSONDecoder().decode(UploadQueueArchive.self, from: data) {
                     jobs = archive.jobs; deletedBatches = archive.deletedBatches; canUndoDelete = !deletedBatches.isEmpty
+                    dateLegacyDeletedUploads()
+                    if applyClearedUploads() { persist(notifyCloud: false) }
                 } else { jobs = try JSONDecoder().decode([UploadJob].self, from: data) }
                 for index in jobs.indices {
                     if jobs[index].status == .transcribing { jobs[index].status = .queued }
-                    if jobs[index].status == .queued, let state = try? FileCheckpointStore.load(checkpointURL(jobs[index].id), model: jobs[index].model) {
+                    if jobs[index].status == .queued, let state = try? FileCheckpointStore.position(checkpointURL(jobs[index].id), model: jobs[index].model) {
                         jobs[index].progress = state.fraction
                         jobs[index].message = "Resuming from " + mediaTime(Double(state.nextSample) / 16000)
                     }
                 }
                 for deleted in deletedBatches.flatMap({ $0 }) where !jobs.contains(where: { $0.id == deleted.id }) { removeWorkFiles(deleted.id) }
+                expireDeletedUploads()
             }
         } catch { issue = "Couldn't restore the upload queue: " + error.localizedDescription }
     }
     func requestImport(batch: Bool) { importRequest = UploadImportRequest(batch: batch) }
     func connect(to store: VoiceStore) {
         self.store = store
-        cloud.restore = { [weak self] in self?.restoreUploads($0, removed: $1) ?? false }
+        cloud.restore = { [weak self] in self?.restoreUploads($0, trashed: $1, removed: $2, cleared: $3) ?? false }
         cloud.onError = { [weak store] in store?.cloudSync.reportUploadError($0) }
         cloud.update(jobs, deleted: deletedBatches.flatMap { $0 })
         cloud.start()
         resumeProcessing()
     }
-    private func restoreUploads(_ incoming: [UploadJob], removed: Set<UUID>) -> Bool {
-        let previous = jobs
+    private func restoreUploads(_ incoming: [UploadJob], trashed: [UploadJob], removed: Set<UUID>, cleared: Set<UUID>) -> Bool {
+        let previous = jobs, previousTrash = deletedBatches
         let ids = Set(incoming.map(\.id)).union(removed)
         let cancelsActive = jobs.contains { ids.contains($0.id) && $0.status == .transcribing }
         jobs.removeAll { ids.contains($0.id) }
         jobs.append(contentsOf: incoming)
         jobs.sort { $0.date < $1.date }
-        guard persist(notifyCloud: false) else { jobs = previous; return false }
+        removeFromTrash(Set(incoming.map(\.id)).union(cleared).union(trashed.map(\.id)))
+        if !trashed.isEmpty { deletedBatches.append(trashed) }
+        canUndoDelete = !deletedBatches.isEmpty
+        guard persist(notifyCloud: false) else {
+            jobs = previous; deletedBatches = previousTrash; canUndoDelete = !deletedBatches.isEmpty
+            return false
+        }
         if cancelsActive, let running = task {
             generation = UUID()
             running.cancel()
@@ -100,9 +110,10 @@ final class UploadQueue: ObservableObject {
         }
     }
     func job(_ id: UUID) -> UploadJob? { jobs.first { $0.id == id } }
-    private func change(_ id: UUID, _ body: (inout UploadJob) -> Void) {
-        guard let index = jobs.firstIndex(where: { $0.id == id }) else { return }
-        body(&jobs[index]); persist()
+    @discardableResult private func change(_ id: UUID, _ body: (inout UploadJob) -> Void) -> Bool {
+        guard let index = jobs.firstIndex(where: { $0.id == id }) else { return false }
+        body(&jobs[index])
+        return persist()
     }
     @discardableResult private func persist(notifyCloud: Bool = true, restoring: Set<UUID> = []) -> Bool {
         do { try FileManager.default.createDirectory(at: Self.directory, withIntermediateDirectories: true)
@@ -114,13 +125,23 @@ final class UploadQueue: ObservableObject {
     }
     @discardableResult
     func openDocuments(_ urls: [URL]) async -> [UUID] {
-        let ids = await importFiles(urls, model: UploadPreferences.model, enqueue: urls.count > 1)
-        if urls.count == 1, let id = ids.first {
+        var media: [URL] = []
+        for url in urls {
+            let access = url.startAccessingSecurityScopedResource()
+            defer { if access { url.stopAccessingSecurityScopedResource() } }
+            let tracks = try? await AVURLAsset(url: url).loadTracks(withMediaType: .audio)
+            if tracks?.isEmpty == false { media.append(url) }
+        }
+        let ids = await importFiles(media, model: UploadPreferences.model, enqueue: media.count > 1)
+        if media.count == 1, let id = ids.first {
             requestedList = false
             requestedDetailID = id
         } else if !ids.isEmpty {
             requestedDetailID = nil
             requestedList = true
+        }
+        if media.count != urls.count, issue == nil {
+            issue = "iScribr could not read audio from one or more of the selected files."
         }
         return ids
     }
@@ -291,19 +312,42 @@ final class UploadQueue: ObservableObject {
     }
     func selectModel(_ model: CaptionModel, for id: UUID) {
         guard model.canTranscribeFiles, job(id)?.status != .transcribing else { return }
+        UserDefaults.standard.set(model.rawValue, forKey: "uploadModel")
         if job(id)?.model != model { try? FileManager.default.removeItem(at: checkpointURL(id)); change(id) { $0.progress = 0; $0.message = nil } }
         change(id) { $0.model = model }
         store?.models.prepareNeuralEngine(for: model)
     }
     func enqueue(_ ids: Set<UUID>) {
         for id in ids where job(id)?.status != .transcribing && job(id)?.status != .complete {
-            change(id) { $0.status = .queued; $0.message = nil }
+            let usePreference = job(id)?.status == .ready
+            change(id) {
+                if usePreference { $0.model = UploadPreferences.model }
+                $0.status = .queued
+                $0.message = nil
+            }
         }
         resumeProcessing()
     }
+    func toggleTranscriptionPause(_ id: UUID) async {
+        guard let status = job(id)?.status else { return }
+        if status == .paused {
+            enqueue([id])
+            return
+        }
+        guard status == .queued || status == .transcribing else { return }
+        change(id) { $0.status = .paused }
+        if status == .transcribing, let running = task {
+            generation = UUID()
+            running.cancel()
+            await running.value
+        }
+        resumeProcessing()
+    }
+
     func togglePause() { paused.toggle(); if !paused { resumeProcessing() } }
     func transcribeAgain(_ ids: Set<UUID>, model: CaptionModel) {
         guard model.canTranscribeFiles else { return }
+        UserDefaults.standard.set(model.rawValue, forKey: "uploadModel")
         for id in ids where job(id)?.status != .transcribing {
             removeWorkFiles(id)
             change(id) { $0.model = model; $0.status = .queued; $0.progress = 0; $0.message = nil }
@@ -350,12 +394,26 @@ final class UploadQueue: ObservableObject {
         let token = generation
         task = Task { [weak self] in
             guard let self else { return }
-            defer { self.task = nil; self.background.finish(success: !Task.isCancelled) }
+            let worker = FileTranscriber(reusesModels: !AppLayout.isDesktop)
+            let memoryWarnings = Task {
+                for await _ in NotificationCenter.default.notifications(named: UIApplication.didReceiveMemoryWarningNotification) {
+                    await worker.releaseModel()
+                }
+            }
+            var savedAllResults = true
+            defer {
+                memoryWarnings.cancel()
+                self.task = nil
+                self.background.finish(success: savedAllResults && !Task.isCancelled)
+            }
             while !Task.isCancelled, !self.paused, !self.suspended, token == self.generation,
                   let next = self.jobs.first(where: self.canProcess) {
                 self.change(next.id) { $0.status = .transcribing; $0.message = "Preparing audio…" }
                 do {
+                    await worker.releaseModel(unless: next.model)
+                    try Task.checkCancellation()
                     if next.downloadSharedModel == true, next.model.canTranscribeFiles, !ModelCatalog.installed(next.model), let store = self.store {
+                        await worker.releaseModel()
                         self.change(next.id) { $0.message = "Downloading " + next.model.title + "…" }
                         await store.models.install(next.model)
                         try Task.checkCancellation()
@@ -363,42 +421,55 @@ final class UploadQueue: ObservableObject {
                     guard next.model.canTranscribeFiles, ModelCatalog.installed(next.model) else {
                         throw CaptionError.message("Download \(next.model.title) or choose an installed transcription model.")
                     }
-                    if next.model == .apple {
-                        let status = await withCheckedContinuation { continuation in
-                            SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
-                        }
-                        guard status == .authorized else { throw CaptionError.message("Allow Speech Recognition in Settings, or choose a downloaded model.") }
-                    }
-                    let result = try await self.worker.transcribe(self.source(next), model: next.model, checkpointURL: self.checkpointURL(next.id), normalizedCache: self.normalizedURL(next.id)) { [weak self] progress, text in
+                    let result = try await worker.transcribe(self.source(next), model: next.model, checkpointURL: self.checkpointURL(next.id), normalizedCache: self.normalizedURL(next.id)) { [weak self] progress, text in
                         await self?.report(next.id, generation: token, progress: progress, text: text)
                     }
                     try Task.checkCancellation()
-                    guard token == self.generation, self.job(next.id) != nil else { break }
-                    self.change(next.id) {
+                    guard token == self.generation, let previous = self.jobs.firstIndex(where: { $0.id == next.id }) else { break }
+                    let inProgress = self.jobs[previous]
+                    guard self.change(next.id, {
                         $0.status = .complete; $0.progress = 1; $0.message = nil; $0.duration = result.duration
                         $0.downloadSharedModel = nil
                         $0.transcript = Transcript(id: next.id, text: result.text, originalText: next.transcript?.text, generatedTitle: URL(fileURLWithPath: next.name).deletingPathExtension().lastPathComponent, cues: result.cues, duration: result.duration)
+                    }) else {
+                        // Keep the final checkpoint and source available for a retry.
+                        var queued = inProgress
+                        queued.status = .queued
+                        queued.message = "Progress saved"
+                        self.jobs[previous] = queued
+                        savedAllResults = false
+                        break
                     }
                     self.completedJobs += 1
                     try? FileManager.default.removeItem(at: self.checkpointURL(next.id))
                     try? FileManager.default.removeItem(at: self.normalizedURL(next.id))
-                } catch is CancellationError {
-                    guard token == self.generation else { break }
-                    let checkpoint = try? FileCheckpointStore.load(self.checkpointURL(next.id), model: next.model)
-                    self.change(next.id) { $0.status = .queued; $0.message = "Progress saved"; $0.progress = checkpoint?.fraction ?? 0 }
-                    break
                 } catch {
+                    guard token == self.generation else { break }
+                    if Task.isCancelled || error is CancellationError {
+                        let checkpoint = try? FileCheckpointStore.position(self.checkpointURL(next.id), model: next.model)
+                        self.change(next.id) { $0.status = .queued; $0.message = "Progress saved"; $0.progress = checkpoint?.fraction ?? 0 }
+                        break
+                    }
+                    await worker.releaseModel()
                     guard token == self.generation else { break }
                     self.change(next.id) { $0.status = .failed; $0.message = error.localizedDescription }
                 }
             }
+            await worker.releaseModel()
         }
     }
     private func report(_ id: UUID, generation token: UUID, progress: Double, text: String) {
         guard token == generation, let index = jobs.firstIndex(where: { $0.id == id }), jobs[index].status == .transcribing else { return }
-        jobs[index].progress = progress
-        jobs[index].message = text.isEmpty ? "Listening for speech…" : text
-        if sharedBackgroundTask == nil, background.hasExecution { backgroundStatus = background.message }
+        let message = text.isEmpty ? "Listening for speech…" : text
+        if jobs[index].progress != progress || jobs[index].message != message {
+            var job = jobs[index]
+            job.progress = progress
+            job.message = message
+            jobs[index] = job
+        }
+        if sharedBackgroundTask == nil, background.hasExecution, backgroundStatus != background.message {
+            backgroundStatus = background.message
+        }
         background.report(file: jobs[index].name, fraction: progress, completed: completedJobs,
                           remaining: jobs.filter { $0.status == .queued || $0.status == .transcribing }.count)
     }
@@ -414,7 +485,10 @@ final class UploadQueue: ObservableObject {
             if let saved = job.savedNoteID, store.recordings.contains(where: { $0.id == saved }) {
                 store.update(saved, text: transcript.text, cues: transcript.cues); continue
             }
-            let filename = id.uuidString + "-upload." + (source(job).pathExtension.isEmpty ? "bin" : source(job).pathExtension)
+            transcript.id = job.savedNoteID ?? transcript.id
+            if store.cloudSync.isRecordingCleared(transcript.id) { transcript.id = UUID() }
+            let mediaID = transcript.id == job.transcript?.id ? id : transcript.id
+            let filename = mediaID.uuidString + "-upload." + (source(job).pathExtension.isEmpty ? "bin" : source(job).pathExtension)
             let destination = VoiceStore.directory.appendingPathComponent("Recordings").appendingPathComponent(filename)
             let original = source(job)
             try await Task.detached(priority: .userInitiated) {
@@ -434,6 +508,8 @@ final class UploadQueue: ObservableObject {
         var removed = jobs.filter { ids.contains($0.id) }
         guard !removed.isEmpty else { return }
         let active = removed.contains { $0.status == .transcribing }
+        let deletedAt = Date()
+        for index in removed.indices { removed[index].deletedAt = deletedAt }
         for index in removed.indices where removed[index].status == .queued || removed[index].status == .transcribing {
             removed[index].status = .ready; removed[index].progress = 0; removed[index].message = nil
         }
@@ -451,12 +527,73 @@ final class UploadQueue: ObservableObject {
             cancelled?.cancel()
             await cancelled?.value
         }
-        for id in ids { removeWorkFiles(id) }
+        for id in ids where job(id) == nil { removeWorkFiles(id) }
     }
     func undoDelete() {
-        guard let batch = deletedBatches.popLast() else { return }
-        jobs.append(contentsOf: batch.filter { deleted in !jobs.contains { $0.id == deleted.id } })
-        jobs.sort { $0.date < $1.date }; canUndoDelete = !deletedBatches.isEmpty; persist(restoring: Set(batch.map(\.id)))
+        guard let date = lastUploadDeletionDate,
+              let batch = deletedBatches.last(where: { $0.contains { $0.deletedAt == date } }) else { return }
+        restoreDeletedUploads(Set(batch.filter { $0.deletedAt == date }.map(\.id)))
+    }
+    func restoreDeletedUploads(_ ids: Set<UUID>) {
+        let restored = deletedUploads.filter { ids.contains($0.id) }
+        guard !restored.isEmpty else { return }
+        let previousJobs = jobs, previousTrash = deletedBatches
+        for var item in restored where job(item.id) == nil {
+            item.deletedAt = nil
+            jobs.append(item)
+        }
+        jobs.sort { $0.date < $1.date }
+        removeFromTrash(ids)
+        if !persist(restoring: Set(restored.map(\.id))) {
+            jobs = previousJobs; deletedBatches = previousTrash; canUndoDelete = !deletedBatches.isEmpty
+        }
+    }
+    func clearDeletedUploads(_ ids: Set<UUID>) {
+        let cleared = deletedUploads.filter { ids.contains($0.id) }
+        guard !cleared.isEmpty else { return }
+        do {
+            try cloud.clear(cleared)
+            applyClearedUploads()
+            persist(notifyCloud: false)
+        } catch { issue = "Couldn't clear deleted uploads: " + error.localizedDescription }
+    }
+    func expireDeletedUploads(now: Date = .now) {
+        let cutoff = now.addingTimeInterval(-RecentlyDeletedRetention.duration)
+        clearDeletedUploads(Set(deletedUploads.filter { ($0.deletedAt ?? now) <= cutoff }.map(\.id)))
+    }
+    private func dateLegacyDeletedUploads() {
+        let now = Date()
+        var migrated = false
+        for batch in deletedBatches.indices {
+            for item in deletedBatches[batch].indices where deletedBatches[batch][item].deletedAt == nil {
+                let id = deletedBatches[batch][item].id
+                deletedBatches[batch][item].deletedAt = cloud.deletionDate(id) ?? now
+                migrated = true
+            }
+        }
+        if migrated { persist(notifyCloud: false) }
+    }
+    private func removeFromTrash(_ ids: Set<UUID>) {
+        deletedBatches = deletedBatches.map { $0.filter { !ids.contains($0.id) } }.filter { !$0.isEmpty }
+        canUndoDelete = !deletedBatches.isEmpty
+    }
+    @discardableResult
+    private func applyClearedUploads() -> Bool {
+        let cleared = cloud.clearedUploads
+        guard !cleared.isEmpty else { return false }
+        let previousCount = jobs.count + deletedUploads.count
+        let ids = Set(cleared.map(\.id))
+        jobs.removeAll { ids.contains($0.id) }
+        removeFromTrash(ids)
+        let files = FileManager.default
+        for entry in cleared where entry.file == URL(fileURLWithPath: entry.file).lastPathComponent {
+            let url = Self.directory.appendingPathComponent(entry.file)
+            if files.fileExists(atPath: url.path) {
+                do { try files.removeItem(at: url) }
+                catch { issue = "Couldn't remove deleted upload files: " + error.localizedDescription }
+            }
+        }
+        return jobs.count + deletedUploads.count != previousCount
     }
     #if DEBUG
     func backgroundTestSnapshot(_ id: UUID) -> [String: Any] {

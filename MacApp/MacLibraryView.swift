@@ -40,6 +40,9 @@ struct MacLibraryView: View {
                     ForEach(visible) { item in
                         fileRow(item).tag(item.id)
                             .contextMenu {
+                                    if item.job.status.canPauseOrResume {
+                                        Button { Task { await store.toggleTranscriptionPause(item.id) } } label: { Label(item.job.status == .paused ? "Resume transcription" : "Pause transcription", systemImage: item.job.status == .paused ? "play" : "pause") }
+                                    }
                                 if item.job.status == .complete {
                                     Menu("Transcribe Again") { ForEach(CaptionModel.recommendedForFiles) { model in Button(model.title) { store.transcribeAgain(actionIDs(item.id), model: model) } } }
                                 } else { Button("Transcribe") { store.enqueue(actionIDs(item.id)) }.disabled(item.job.status == .transcribing) }

@@ -5,12 +5,13 @@ import SherpaOnnxC
 import os
 #endif
 
-// Batch models are used after Stop. They are never presented as low-latency engines.
+// Batch models decode bounded audio windows for both files and live captions.
 actor OfflineRecognizer {
     private var loadedModel: CaptionModel?
     private var session: OpaquePointer?
     private var neuralSenseVoice: SenseVoiceNeuralRecognizer?
     private var neuralSenseVoiceFailed = false
+    private var bufferedWhisper: TranscriptRefiner?
     deinit {
         if let session { SherpaOnnxDestroyOfflineRecognizer(session) }
     }
@@ -35,15 +36,7 @@ actor OfflineRecognizer {
             guard !text.isEmpty else { throw CaptionError.message("No refined speech found. Original text kept.") }
             return text
         }
-        let useNeuralSenseVoice = model == .senseVoice && !neuralSenseVoiceFailed && ModelCatalog.neuralEngineInstalled(model)
-        if useNeuralSenseVoice, await SpeechCompute.prefersNeuralEngine() {
-            if neuralSenseVoice == nil, let ready = await SenseVoiceNeuralCache.shared.ready {
-                if let session { SherpaOnnxDestroyOfflineRecognizer(session); self.session = nil }
-                neuralSenseVoice = ready
-            }
-        } else {
-            neuralSenseVoice = nil
-        }
+        await prepareNeuralRecognizer(for: model)
         let audio = try AVAudioFile(forReading: url)
         var parts: [String] = []
         // Overlap windows and align recognized words at joins, retaining boundary speech.
@@ -56,19 +49,7 @@ actor OfflineRecognizer {
             let buffer = AVAudioPCMBuffer(pcmFormat: audio.processingFormat, frameCapacity: count)!
             try audio.read(into: buffer)
             guard let samples = buffer.floatChannelData?[0] else { throw CaptionError.message("Couldn't read recording.") }
-            var text: String?
-            if let neuralSenseVoice {
-                do {
-                    text = try await neuralSenseVoice.decode(samples: Array(UnsafeBufferPointer(start: samples, count: Int(buffer.frameLength))))
-                } catch {
-                    try Task.checkCancellation()
-                    self.neuralSenseVoice = nil
-                    neuralSenseVoiceFailed = true
-                }
-            }
-            guard let text = try text ?? decode(load(model), samples: samples, count: Int32(buffer.frameLength)) else {
-                throw CaptionError.message("Couldn't decode this part of the recording.")
-            }
+            let text = try await decodeWindow(Array(UnsafeBufferPointer(start: samples, count: Int(buffer.frameLength))), model: model)
             parts.append(text)
             if offset + Int64(count) >= audio.length { break }
             offset += window - overlap
@@ -76,6 +57,60 @@ actor OfflineRecognizer {
         try Task.checkCancellation()
         let text = TranscriptJoiner.join(parts)
         guard allowEmpty || !text.isEmpty else { throw CaptionError.message("No refined speech found. Original text kept.") }
+        return text
+    }
+
+    func prepareBuffered(model: CaptionModel) async throws {
+        if model.spec?.family == "whisper" {
+            let whisper = TranscriptRefiner()
+            try await whisper.prepareRefinement(model: ModelCatalog.file(model, role: "model"))
+            bufferedWhisper = whisper
+        } else {
+            await prepareNeuralRecognizer(for: model)
+            if neuralSenseVoice == nil { _ = try load(model) }
+        }
+    }
+
+    func decodeBuffered(_ samples: [Float], model: CaptionModel) async throws -> String {
+        try Task.checkCancellation()
+        if let bufferedWhisper {
+            return try await bufferedWhisper.refine(samples: samples)
+        }
+        guard !samples.isEmpty, samples.reduce(Float(0), { $0 + $1 * $1 }) / Float(samples.count) > 0.0000001 else { return "" }
+        return try await decodeWindow(samples, model: model)
+    }
+
+    private func prepareNeuralRecognizer(for model: CaptionModel) async {
+        let useNeuralSenseVoice = model == .senseVoice && !neuralSenseVoiceFailed && ModelCatalog.neuralEngineInstalled(model)
+        if useNeuralSenseVoice, await SpeechCompute.prefersNeuralEngine() {
+            if neuralSenseVoice == nil, let ready = await SenseVoiceNeuralCache.shared.ready {
+                if let session { SherpaOnnxDestroyOfflineRecognizer(session); self.session = nil }
+                neuralSenseVoice = ready
+            }
+        } else {
+            neuralSenseVoice = nil
+        }
+    }
+
+    func decodeWindow(_ samples: [Float], model: CaptionModel) async throws -> String {
+        try Task.checkCancellation()
+        if let neuralSenseVoice {
+            do {
+                let text = try await neuralSenseVoice.decode(samples: samples)
+                try Task.checkCancellation()
+                return text
+            } catch {
+                try Task.checkCancellation()
+                self.neuralSenseVoice = nil
+                neuralSenseVoiceFailed = true
+            }
+        }
+        let recognizer = try load(model)
+        let text = samples.withUnsafeBufferPointer { buffer in
+            buffer.baseAddress.flatMap { decode(recognizer, samples: $0, count: Int32(buffer.count)) }
+        }
+        try Task.checkCancellation()
+        guard let text else { throw CaptionError.message("Couldn't decode this part of the recording.") }
         return text
     }
 
@@ -99,10 +134,10 @@ actor OfflineRecognizer {
         // The INT8 Unified checkpoint peaks at roughly 1.1 GB in the CPU smoke test.
         // Keep headroom for the app and native runtime, especially on older phones.
         if model == .parakeetUnified, os_proc_available_memory() < 1_300_000_000 {
-            throw CaptionError.message("Parakeet Unified needs more available memory. Choose a smaller transcription model for this file.")
+            throw CaptionError.message("Parakeet Unified needs more available memory. Choose a smaller voice model on this device.")
         }
         #endif
-        guard let spec = model.spec else { throw CaptionError.message("Choose a saved-text model.") }
+        guard let spec = model.spec else { throw CaptionError.message("Choose a voice model.") }
         var strings: [UnsafeMutablePointer<CChar>] = []
         func string(_ value: String) -> UnsafePointer<CChar> { let p = strdup(value)!; strings.append(p); return UnsafePointer(p) }
         func path(_ role: String) throws -> UnsafePointer<CChar> { string(try ModelCatalog.file(model, role: role).path) }
@@ -138,7 +173,7 @@ actor OfflineRecognizer {
             config.model_config.qwen3_asr.temperature = 0.000001
             config.model_config.qwen3_asr.top_p = 0.8
             config.model_config.qwen3_asr.seed = 42
-        default: throw CaptionError.message("Unsupported saved-text model.")
+        default: throw CaptionError.message("This voice model doesn't support batch decoding.")
         }
         try Task.checkCancellation()
         guard let recognizer = SherpaOnnxCreateOfflineRecognizer(&config) else {

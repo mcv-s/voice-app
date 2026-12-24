@@ -39,9 +39,20 @@ struct ShareInboxTests {
         let web = NSItemProvider(item: link as NSURL, typeIdentifier: UTType.url.identifier)
         let remote = try await ShareInbox.receive([web], in: inbox)
         precondition(remote.files[0].remoteURL == link)
+        let generic = NSItemProvider()
+        generic.suggestedName = "Interview.wav"
+        generic.registerFileRepresentation(forTypeIdentifier: UTType.data.identifier, fileOptions: [], visibility: .all) { callback in
+            callback(file, false, nil)
+            return nil
+        }
+        let genericBatch = try await ShareInbox.receive([generic], in: inbox)
+        let genericFile = inbox.appendingPathComponent(genericBatch.id.uuidString)
+            .appendingPathComponent(genericBatch.files[0].filename!)
+        let genericBytes = try Data(contentsOf: genericFile)
+        precondition(genericBatch.files[0].displayName == "Interview.wav" && genericBytes == original)
         try FileManager.default.createDirectory(at: inbox.appendingPathComponent(".receiving-interrupted"), withIntermediateDirectories: true)
         pending = try ShareInbox.pending(in: inbox)
-        precondition(pending.count == 3)
+        precondition(pending.count == 4)
         let invalid = SharedImport(id: UUID(), date: Date(), files: [SharedImportFile(filename: "../escape.wav")])
         let folder = inbox.appendingPathComponent(invalid.id.uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

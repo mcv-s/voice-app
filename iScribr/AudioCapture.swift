@@ -22,6 +22,8 @@ final class AudioCapture: @unchecked Sendable {
     private var engine: AVAudioEngine?
     private let lock = NSLock()
     private var samples: [Float] = []
+    private var readOffset = 0
+    private var maxBufferedFrames = 32_000
     private var heldPeak: Float = 0
     private var receivedBuffers = 0
     private var convertedFrames = 0
@@ -38,15 +40,16 @@ final class AudioCapture: @unchecked Sendable {
     #if DEBUG
     private var fixtureTask: Task<Void, Never>?
     #endif
-    private var audioSink: (@Sendable ([Float]) -> Void)?
+    private var audioSink: (@Sendable ([Float]) -> Bool)?
 
-    private func reset() {
+    private func reset(bufferedCaptions: Bool) {
         lock.lock(); defer { lock.unlock() }
-        samples = []; firstBufferedFrame = 0; lastReadFrame = 0; heldPeak = 0; receivedBuffers = 0; convertedFrames = 0; captureError = nil
+        maxBufferedFrames = 16_000 * (bufferedCaptions ? 12 : 2)
+        samples = []; readOffset = 0; firstBufferedFrame = 0; lastReadFrame = 0; heldPeak = 0; receivedBuffers = 0; convertedFrames = 0; captureError = nil
     }
 
-    func start(audioSink: (@Sendable ([Float]) -> Void)? = nil) throws {
-        self.audioSink = audioSink
+    func start(bufferedCaptions: Bool = false, audioSink: (@Sendable ([Float]) -> Bool)? = nil) throws {
+        lock.withLock { self.audioSink = audioSink }
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--microphone-fixture") {
             let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("streaming-fixture.wav")
@@ -57,7 +60,7 @@ final class AudioCapture: @unchecked Sendable {
             let values = Array(UnsafeBufferPointer(start: data.floatChannelData![0], count: Int(data.frameLength)))
             let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)!
             let (target, converter) = try Self.makeConverter(format)
-            reset(); inputName = "Test audio fixture"
+            reset(bufferedCaptions: bufferedCaptions); inputName = "Test audio fixture"
             fixtureTask = Task.detached { [weak self] in
                 var offset = 0
                 while !Task.isCancelled {
@@ -76,7 +79,9 @@ final class AudioCapture: @unchecked Sendable {
         #endif
         let engine = AVAudioEngine(); self.engine = engine
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.record, mode: .measurement, options: [])
+        // Use the system's standard recording processing for saved audio and captions.
+        try session.setCategory(.record, mode: .default, options: [])
+        try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
         try session.setActive(true)
         let input = engine.inputNode
         if input.isVoiceProcessingEnabled { try input.setVoiceProcessingEnabled(false) }
@@ -87,7 +92,7 @@ final class AudioCapture: @unchecked Sendable {
         }
         let format = input.outputFormat(forBus: 0)
         let (target, converter) = try Self.makeConverter(format)
-        reset()
+        reset(bufferedCaptions: bufferedCaptions)
         lock.lock()
         inputName = session.currentRoute.inputs.map(\.portName).joined(separator: ", ")
         lock.unlock()
@@ -151,35 +156,40 @@ final class AudioCapture: @unchecked Sendable {
             ambientGain = ambientGain * 0.8 + desired * 0.2
             values = values.map { max(-0.98, min(0.98, $0 * ambientGain)) }
         } else { ambientGain = 1 }
-        convertedFrames += values.count
         // Persist every frame independently, even when recognition is slow.
-        audioSink?(values)
+        guard audioSink?(values) != false else { return }
+        convertedFrames += values.count
         samples.append(contentsOf: values)
-        if samples.count > 32000 {
-            let discard = samples.count - 16000
-            samples.removeFirst(discard); firstBufferedFrame += discard
+        let unread = samples.count - readOffset
+        if unread > maxBufferedFrames {
+            let discard = unread - maxBufferedFrames / 2
+            readOffset += discard; firstBufferedFrame += discard
         }
+        compactSamples()
     }
 
     func takeLatest(final: Bool = false) throws -> LiveAudioSlice? {
         lock.lock(); defer { lock.unlock() }
         if let captureError { throw CaptionError.message(captureError) }
-        let count = final ? min(samples.count, 1600) : 1600
-        guard count > 0, samples.count >= count else { return nil }
+        let unread = samples.count - readOffset
+        let count = final ? min(unread, 1600) : 1600
+        guard count > 0, unread >= count else { return nil }
         let start = firstBufferedFrame
-        let result = LiveAudioSlice(samples: Array(samples.prefix(count)), startFrame: start, skippedFrames: max(0, start - lastReadFrame), restartStream: restartRequested)
-        samples.removeFirst(count); firstBufferedFrame += count; lastReadFrame = firstBufferedFrame; restartRequested = false
+        let result = LiveAudioSlice(samples: Array(samples[readOffset..<(readOffset + count)]), startFrame: start, skippedFrames: max(0, start - lastReadFrame), restartStream: restartRequested)
+        readOffset += count; firstBufferedFrame += count; lastReadFrame = firstBufferedFrame; restartRequested = false
+        compactSamples()
         return result
     }
 
     func take(final: Bool = false) throws -> [Float]? {
-        lock.lock(); defer { lock.unlock() }
-        if let captureError { throw CaptionError.message(captureError) }
-        let count = final ? min(samples.count, 1600) : 1600
-        guard count > 0, samples.count >= count else { return nil }
-        let result = Array(samples.prefix(count))
-        samples.removeFirst(count); firstBufferedFrame += count; lastReadFrame = firstBufferedFrame
-        return result
+        try takeLatest(final: final)?.samples
+    }
+
+    private func compactSamples() {
+        if readOffset >= 3200 && readOffset >= samples.count / 2 {
+            samples.removeFirst(readOffset)
+            readOffset = 0
+        }
     }
 
     func microphoneSnapshot() -> MicrophoneSnapshot {
@@ -197,7 +207,12 @@ final class AudioCapture: @unchecked Sendable {
         engine?.stop()
         if tapped { engine?.inputNode.removeTap(onBus: 0); tapped = false }
         engine = nil
+        lock.withLock { audioSink = nil }
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    func clearBufferedAudio() {
+        lock.withLock { samples = []; readOffset = 0 }
     }
 
     #if DEBUG

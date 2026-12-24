@@ -11,10 +11,18 @@ private struct TranscriptionOptions: View {
     @EnvironmentObject private var store: VoiceStore
     @ObservedObject var library: ModelLibrary
     @AppStorage("betaSpeakers") private var speakers = false
+    @AppStorage(RecordingRetention.key) private var recordingRetention = RecordingRetention.ask
     var body: some View {
         Form {
             LiveActivityOption(controller: store.liveActivity)
             Section("Listening") { ListeningModeOptions() }
+            Section {
+                Picker("Keeping Recordings", selection: $recordingRetention) {
+                    Text("Ask").tag(RecordingRetention.ask)
+                    Text("Always Keep").tag(RecordingRetention.alwaysKeep)
+                    Text("Always Delete").tag(RecordingRetention.alwaysDelete)
+                }
+            } footer: { Text("Deleted recordings go to Recently Deleted.") }
             Section("Live captions") {
                 NavigationLink {
                     ModelLibraryView(library: library, notesAI: store.notesAISettings)
@@ -67,14 +75,19 @@ struct ManageDataPage: View {
 }
 
 struct SetupFlow: View {
-    @EnvironmentObject private var store: VoiceStore
-    @AppStorage("setupComplete") private var complete = false
+    @ObservedObject var library: ModelLibrary
     @AppStorage("captionSize") private var size = 36.0
     @State private var step = 0
+    let prepareRecordingModel: () -> Void
+    let finish: () -> Void
+    private let lastStep = 2
+
+    private var recordingModelReady: Bool { ModelCatalog.installed(.fastConformer) }
+
     var body: some View {
         NavigationStack {
             VStack(alignment: .leading, spacing: 24) {
-                PercentageBar(value: Double(step) / 4)
+                PercentageBar(value: Double(step) / Double(lastStep))
                 ScrollView { VStack(alignment: .leading, spacing: 24) {
                     switch step {
                     case 0:
@@ -82,33 +95,28 @@ struct SetupFlow: View {
                         Text("Welcome to iScribr").font(.largeTitle.bold())
                         Text("Read conversations as they happen, or record notes and meetings to return to later.").font(.title3)
                         Label("Transcription stays on this iPhone", systemImage: "iphone")
-                        Text("Choose a comfortable text size and an offline model. Model downloads need internet once.").foregroundColor(.secondary)
+                        Text("Set your text size while iScribr downloads its offline recording model. The download needs an internet connection.").foregroundColor(.secondary)
                     case 1:
                         Text("Make it easy to read").font(.largeTitle.bold())
                         Text("You can change this anytime with the paintbrush.").foregroundColor(.secondary)
                         Slider(value: $size, in: 20...64, step: 1).accessibilityLabel("Transcript text size")
                         Text("\(Int(size)) pt").font(.caption)
                         Group { Text("Your words appear here, clearly and comfortably.").font(.system(size: size, weight: .medium)).frame(maxWidth: .infinity, alignment: .leading).padding() }.background(VoiceTheme.surface, in: RoundedRectangle(cornerRadius: 18))
-                    case 2:
-                        Text(AppLayout.isDesktop ? "Choose your transcription model" : "Choose your voice model").font(.largeTitle.bold())
-                        Text("Both run offline after download. Choose one to download or use an existing model.").foregroundColor(.secondary)
-                        SetupModels(library: store.models)
-                    case 3:
-                        Text("Make it yours").font(.largeTitle.bold())
-                        SetupPreferences(notesAI: store.notesAISettings)
                     default:
-                        if AppLayout.isDesktop {
-                            Text("Ready to transcribe").font(.largeTitle.bold())
-                            Label("Upload from Files, Photos, or a link", systemImage: "arrow.up.doc")
-                            Label("Review captions alongside your media", systemImage: "captions.bubble")
-                            Label("Export text, subtitles, and original media", systemImage: "square.and.arrow.up")
+                        Text(recordingModelReady ? "Ready for your first recording" : "Preparing your first recording")
+                            .font(.largeTitle.bold())
+                        if recordingModelReady {
+                            Label("Record saves audio and live text", systemImage: "mic.fill")
+                            Label("Pause takes a break; mute keeps time with silence", systemImage: "pause.fill")
+                            Label("Recordings holds your notes, audio and exports", systemImage: "waveform")
+                            Text("You can adjust listening mode and speaker detection in transcription settings.").foregroundColor(.secondary)
                         } else {
-                        Text("Ready for your first recording").font(.largeTitle.bold())
-                        Label("Record saves audio and live text", systemImage: "mic.fill")
-                        Label("Pause takes a break; mute keeps time with silence", systemImage: "pause.fill")
-                        Label("Recordings holds your notes, audio and exports", systemImage: "waveform")
-                        Text("You can adjust listening mode and speaker detection in transcription settings.").foregroundColor(.secondary)
-                        NavigationLink { TranscriptionSettingsPage() } label: { Label("Customize transcription", systemImage: "waveform") }
+                            Text("FastConformer Transducer runs offline after download.").foregroundColor(.secondary)
+                            ModelDownloadState(library: library, model: .fastConformer)
+                            if !library.isPending(.fastConformer) {
+                                if let issue = library.issue { Text(issue).font(.footnote).foregroundColor(.secondary) }
+                                Button("Retry download", action: prepareRecordingModel)
+                            }
                         }
                     }
                 } }
@@ -118,84 +126,19 @@ struct SetupFlow: View {
                         Button { step -= 1 } label: { Text("Back").padding().contentShape(Rectangle()) }
                     }
                     Button {
-                        if step == 4 { complete = true } else { step += 1 }
+                        if step == lastStep { finish() } else { step += 1 }
                     } label: {
-                        Text(step == 4 ? "Start using iScribr" : "Continue")
+                        Text(step == lastStep ? "Start using iScribr" : "Continue")
                             .font(.headline).frame(maxWidth: .infinity).padding(18).foregroundColor(.white)
                             .background(VoiceTheme.button, in: RoundedRectangle(cornerRadius: 16)).contentShape(Rectangle())
                     }
-                        .disabled(step == 2 && (AppLayout.isDesktop ? !ModelCatalog.installed(UploadPreferences.model) : store.recordingModel == nil))
+                        .disabled(step == lastStep && !recordingModelReady)
                 }
             }.padding(24).background(VoiceTheme.background).toolbar(.hidden, for: .navigationBar)
         }.tint(VoiceTheme.accent).interactiveDismissDisabled()
+            .onAppear(perform: prepareRecordingModel)
     }
 }
-private struct SetupPreferences: View {
-    @EnvironmentObject private var store: VoiceStore
-    @ObservedObject var notesAI: NotesAISettings
-    @AppStorage("appearanceMode") private var appearance = "system"
-    var body: some View {
-        VStack(alignment: .leading, spacing: 24) {
-            Picker("Theme", selection: $appearance) { Text("Automatic").tag("system"); Text("Light").tag("light"); Text("Dark green").tag("dark") }.pickerStyle(.segmented)
-            Picker("Listening", selection: $store.ambientListening) { Text("Conversation").tag(false); Text("Ambient").tag(true) }.pickerStyle(.segmented)
-            Text("Ambient lifts quiet room sound, including TV and distant voices.").font(.footnote).foregroundColor(.secondary)
-            Toggle("Automatic titles · Beta", isOn: $notesAI.automaticTitles)
-            Toggle("Automatic summaries · Beta", isOn: $notesAI.automaticSummaries)
-            Text("Both start off and need an optional local language model. You can generate either manually later.").font(.footnote).foregroundColor(.secondary)
-            NavigationLink { AppearancePage() } label: { Label("Font and appearance", systemImage: "textformat") }
-        }
-    }
-}
-private struct SetupModels: View {
-    @EnvironmentObject private var store: VoiceStore
-    @ObservedObject var library: ModelLibrary
-    @State private var requested: CaptionModel?
-    var body: some View {
-        VStack {
-            VStack(spacing: 14) {
-                if AppLayout.isDesktop { option(.whisperSmall, detail: CaptionModel.whisperSmall.transcriptionDescription) }
-                else { option(.fastConformer, detail: CaptionModel.fastConformer.transcriptionDescription) }
-                option(.moonshineTiny, detail: CaptionModel.moonshineTiny.transcriptionDescription)
-                NavigationLink { ModelLibraryView(library: library, notesAI: store.notesAISettings, liveModelsOnly: !AppLayout.isDesktop) } label: { Label("Choose a different model", systemImage: "square.stack.3d.up") }.padding()
-                if !library.message.isEmpty { Text(library.message).font(.footnote).foregroundColor(.secondary) }
-                if let model = store.recordingModel { Label("Selected: " + model.title, systemImage: "checkmark.circle.fill").font(.footnote) }
-            }
-        }.alert("Model", isPresented: Binding(get: { library.issue != nil }, set: { if !$0 { library.issue = nil } })) { Button("OK") { library.issue = nil } } message: { Text(library.issue ?? "") }
-    }
-    private func option(_ model: CaptionModel, detail: String) -> some View {
-        VStack {
-            Button {
-                requested = model
-                let previousModel = store.selectedModel
-                library.download(model) {
-                    guard requested == model, store.selectedModel == previousModel else { return }
-                    if AppLayout.isDesktop { UserDefaults.standard.set(model.id, forKey: "uploadModel") }
-                    else { store.selectRecordingModel(model) }
-                }
-            } label: {
-                HStack {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(model.title).font(.headline)
-                        Text(detail).font(.subheadline).lineLimit(2)
-                    }
-                    Spacer()
-                    VStack(spacing: 4) {
-                        if library.downloading == model { ProgressView().controlSize(.small) }
-                        else {
-                            let selected = AppLayout.isDesktop ? UploadPreferences.model == model : store.selectedModel == model
-                            ModelStatusIcon(model: model, selected: selected).font(.title2)
-                        }
-                        Text(model.sizeLabel).font(.caption2).foregroundColor(.secondary)
-                    }.frame(width: 56)
-                }.frame(maxWidth: .infinity, alignment: .leading).padding(18)
-                    .background(VoiceTheme.surface, in: RoundedRectangle(cornerRadius: 16)).contentShape(Rectangle())
-            }.disabled(library.isPending(model))
-            ModelDownloadState(library: library, model: model)
-        }
-
-    }
-}
-
 struct ShakeToUndo: UIViewControllerRepresentable {
     let action: () -> Void
     func makeUIViewController(context: Context) -> ShakeController { let controller = ShakeController(); controller.action = action; return controller }
@@ -203,8 +146,19 @@ struct ShakeToUndo: UIViewControllerRepresentable {
     final class ShakeController: UIViewController {
         var action: (() -> Void)?
         override var canBecomeFirstResponder: Bool { true }
+        override func viewDidLoad() {
+            super.viewDidLoad()
+            NotificationCenter.default.addObserver(self, selector: #selector(restoreShakeResponder),
+                name: UIResponder.keyboardDidHideNotification, object: nil)
+        }
         override func viewDidAppear(_ animated: Bool) { super.viewDidAppear(animated); becomeFirstResponder() }
-        override func motionEnded(_ motion: UIEvent.EventSubtype, with event: UIEvent?) { if motion == .motionShake { action?() } }
+        @objc private func restoreShakeResponder() {
+            if view.window?.isKeyWindow == true { becomeFirstResponder() }
+        }
+        override func motionEnded(_ motion: UIEvent.EventSubtype, with event: UIEvent?) {
+            if motion == .motionShake { action?() }
+            else { super.motionEnded(motion, with: event) }
+        }
     }
 }
 

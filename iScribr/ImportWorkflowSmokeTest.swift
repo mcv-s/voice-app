@@ -16,8 +16,20 @@ extension VoiceStore {
             if uploads.paused { uploads.togglePause() }
             guard let id = await uploads.importFiles([long], model: .whisperTiny, enqueue: true).first else { throw CaptionError.message("Import failed") }
             let limit = Date().addingTimeInterval(120)
-            while Date() < limit, (uploads.job(id)?.progress ?? 0) == 0 { try await Task.sleep(nanoseconds: 20_000_000) }
+            while Date() < limit, try FileCheckpointStore.position(uploads.checkpointURL(id), model: .whisperTiny) == nil {
+                if let job = uploads.job(id), job.status == .failed {
+                    throw CaptionError.message(job.message ?? "The test upload failed.")
+                }
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
             guard let active = uploads.job(id), active.status == .transcribing else { throw CaptionError.message("The test didn't reach active inference") }
+            await uploads.toggleTranscriptionPause(id)
+            report["pause_survives_relaunch"] = UploadQueue().job(id)?.status == .paused
+            report["pause_retains_checkpoint"] = FileManager.default.fileExists(atPath: uploads.checkpointURL(id).path)
+            await uploads.toggleTranscriptionPause(id)
+            let resumed = Date().addingTimeInterval(30)
+            while uploads.job(id)?.status == .queued && Date() < resumed { try await Task.sleep(nanoseconds: 20_000_000) }
+            report["resumed_active_job"] = uploads.job(id)?.status == .transcribing
             let next = await uploads.importFiles([fixture], model: .fastConformer, enqueue: true).first!
             let start = Date()
             let deletion = Task { await uploads.delete([id]) }
@@ -46,8 +58,9 @@ extension VoiceStore {
         var report: [String: Any] = [:]
         do {
             let source = docs.appendingPathComponent("streaming-fixture.wav")
-            report["whisper_small_default"] = UploadPreferences.defaultModel == .whisperSmall
+            report["kroko_default"] = UploadPreferences.defaultModel == .zipformerKroko
             let savedChoice = UserDefaults.standard.string(forKey: "uploadModel")
+            defer { UserDefaults.standard.set(savedChoice, forKey: "uploadModel") }
             UserDefaults.standard.removeObject(forKey: "uploadDefaultWhisperSmallV1")
             UserDefaults.standard.set(CaptionModel.whisperTiny.rawValue, forKey: "uploadModel")
             UploadPreferences.migrateDefault()
@@ -59,11 +72,21 @@ extension VoiceStore {
             let groups = ModelGroups(CaptionModel.speechModels, selected: isSelected)
             report["models_page_selects_live_recording_model"] = recordingModel == .apple && groups.using == [.apple]
             selectModel(.fastConformer)
-            let downloadedGroups = ModelGroups(CaptionModel.speechModels, selected: isSelected)
+            let downloadedGroups = ModelGroups(CaptionModel.speechModels, sort: .speed, selected: isSelected)
             report["downloaded_model_becomes_live_selection"] = recordingModel == .fastConformer && downloadedGroups.using == [.fastConformer] && downloadedGroups.downloaded.contains(.apple)
+            selectModel(.whisperTiny)
+            report["upload_oriented_model_becomes_live_selection"] = recordingModel == .whisperTiny && isSelected(.whisperTiny)
             report["live_selection_preserves_file_default"] = UserDefaults.standard.string(forKey: "uploadModel") == savedChoice
-            selectedModel = .whisperSmall
-            report["file_only_model_is_not_a_live_selection"] = recordingModel == nil && !isSelected(.whisperSmall)
+            let matchingGroups = ModelGroups(CaptionModel.speechModels, sort: .speed, selected: isSelected)
+            let accuracyGroups = ModelGroups(CaptionModel.speechModels, sort: .accuracy, selected: isSelected)
+            report["sort_preserves_group_membership"] = matchingGroups.using == [.whisperTiny] &&
+                matchingGroups.using == accuracyGroups.using &&
+                Set(matchingGroups.downloaded) == Set(accuracyGroups.downloaded) &&
+                Set(matchingGroups.available) == Set(accuracyGroups.available)
+            report["chosen_sort_applies_within_groups"] = matchingGroups.downloaded == ModelLibrarySort.speed.ordered(matchingGroups.downloaded) &&
+                matchingGroups.available == ModelLibrarySort.speed.ordered(matchingGroups.available) &&
+                accuracyGroups.downloaded == ModelLibrarySort.accuracy.ordered(accuracyGroups.downloaded) &&
+                accuracyGroups.available == ModelLibrarySort.accuracy.ordered(accuracyGroups.available)
             selectedModel = previousRecordingModel
             report["four_recommended_models"] = CaptionModel.recommendedForFiles == [.fastConformer, .whisperSmall, .whisperLarge, .moonshineTiny]
             report["model_sizes_have_no_decimals"] = CaptionModel.allCases.allSatisfy { !$0.sizeLabel.contains(".") }
@@ -74,6 +97,8 @@ extension VoiceStore {
             let opened = await uploads.openDocuments([source])
             if let id = opened.first, let job = uploads.job(id) {
                 report["opened_document_enters_transcription_page"] = job.status == .ready && uploads.requestedDetailID == id
+                uploads.selectModel(.fastConformer, for: id)
+                report["detail_choice_becomes_upload_preference"] = UploadPreferences.model == .fastConformer && selectedModel == previousRecordingModel
                 let copied = try Data(contentsOf: uploads.source(job))
                 report["opened_document_copies_original"] = try copied == Data(contentsOf: source)
             } else {
@@ -81,11 +106,11 @@ extension VoiceStore {
             }
             let openedBatch = await uploads.openDocuments([source, source])
             report["opened_documents_enter_queue"] = openedBatch.count == 2 &&
-                openedBatch.allSatisfy { uploads.job($0)?.status == .queued } && uploads.requestedList
+                openedBatch.allSatisfy { uploads.job($0)?.status == .queued && uploads.job($0)?.model == .fastConformer } && uploads.requestedList
             let single = try await ShareInbox.receive([NSItemProvider(item: source as NSURL, typeIdentifier: UTType.fileURL.identifier)], in: inbox)
             await uploads.receiveSharedImports(from: inbox)
             let imported = uploads.jobs.first { $0.importToken == single.id.uuidString + ":0" }
-            report["single_share_enters_ready_page"] = imported?.status == .ready && imported?.model == .whisperSmall && imported?.name == source.lastPathComponent
+            report["single_share_enters_ready_page"] = imported?.status == .ready && imported?.model == UploadPreferences.model && imported?.name == source.lastPathComponent
             let multiple = try await ShareInbox.receive([NSItemProvider(item: source as NSURL, typeIdentifier: UTType.fileURL.identifier), NSItemProvider(item: source as NSURL, typeIdentifier: UTType.fileURL.identifier)], in: inbox)
             let originalFolder = inbox.appendingPathComponent(multiple.id.uuidString)
             let backup = docs.appendingPathComponent("TestShareBackup-" + UUID().uuidString)
@@ -108,16 +133,27 @@ extension VoiceStore {
                 try? FileManager.default.removeItem(at: checkpoint); try? FileManager.default.removeItem(at: normalized)
                 let work = Task { try await FileTranscriber().transcribe(long, model: model, checkpointURL: checkpoint, normalizedCache: normalized) { _, _ in } }
                 let limit = Date().addingTimeInterval(120)
-                while !FileManager.default.fileExists(atPath: checkpoint.path), Date() < limit { try await Task.sleep(nanoseconds: 20_000_000) }
+                while Date() < limit, try FileCheckpointStore.position(checkpoint, model: model) == nil {
+                    try await Task.sleep(nanoseconds: 20_000_000)
+                }
                 work.cancel()
-                _ = await work.result
-                guard let saved = try FileCheckpointStore.load(checkpoint, model: model) else { throw CaptionError.message("No durable checkpoint") }
+                let outcome = await work.result
+                guard let saved = try FileCheckpointStore.load(checkpoint, model: model) else {
+                    if case .failure(let error) = outcome, !(error is CancellationError) { throw error }
+                    throw CaptionError.message("No durable checkpoint")
+                }
                 report[model.id + "_commits_completed_audio"] = saved.nextSample > 0 && saved.nextSample < saved.totalSamples && !saved.cues.isEmpty
                 let modification = try normalized.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
-                let final = try await FileTranscriber().transcribe(long, model: model, checkpointURL: checkpoint, normalizedCache: normalized) { _, _ in }
+                let worker = FileTranscriber(reusesModels: true)
+                let final = try await worker.transcribe(long, model: model, checkpointURL: checkpoint, normalizedCache: normalized) { _, _ in }
                 report[model.id + "_resume_keeps_committed_cues"] = Array(final.cues.prefix(saved.cues.count)) == saved.cues
                 report[model.id + "_resume_reuses_decoded_audio"] = try normalized.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate == modification
                 report[model.id + "_resume_finishes_at_end"] = try FileCheckpointStore.load(checkpoint, model: model)?.nextSample == saved.totalSamples
+                let warm = try await worker.transcribe(source, model: model) { _, _ in }
+                await worker.releaseModel()
+                let cold = try await worker.transcribe(source, model: model) { _, _ in }
+                report[model.id + "_warm_model_keeps_file_state_separate"] = !warm.text.isEmpty && warm.text == cold.text && warm.cues == cold.cues
+                await worker.releaseModel()
             }
         } catch { report["error"] = error.localizedDescription }
         if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) { try? data.write(to: docs.appendingPathComponent("import-workflow-result.json"), options: .atomic) }

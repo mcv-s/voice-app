@@ -49,7 +49,7 @@ def check(app, distribution):
     require(info.get("LSSupportsOpeningDocumentsInPlace") is True, "Opening media in place must be enabled")
     require(info.get("NSSupportsLiveActivities") is True, "Live Activities disabled")
     require((app / "Assets.car").exists(), "Missing app artwork")
-    require(not list(app.rglob("*.onnx")) and not list(app.rglob("*.gguf")) and not list(app.rglob("*.wav")), "Unexpected model weights or QA fixtures")
+    require(not list(app.rglob("*.onnx")) and not list(app.rglob("*.gguf")) and all(p == app / "ListeningMode.wav" for p in app.rglob("*.wav")), "Unexpected model weights or QA fixtures")
     binary = (app / info["CFBundleExecutable"]).read_bytes()
     for argument in [b"--streaming-smoke-test", b"--microphone-fixture", b"--management-test", b"--preferences-test", b"--release-readiness-test", b"--upload-feature-test", b"--upload-deletion-test", b"--import-workflow-test", b"--background-upload-test"]:
         require(argument not in binary, "Debug harness in Release binary")
@@ -60,7 +60,7 @@ def check(app, distribution):
     require("group.com.iscribr.app" in signed.get("com.apple.security.application-groups", []), "Missing signed import App Group")
     if distribution:
         require(signed.get("com.apple.developer.icloud-container-environment") == "Production", "iCloud distribution must use Production")
-    for name in ["MOONSHINE-LICENSE", "SHERPA-ONNX-LICENSE", "ONNXRUNTIME-LICENSE", "WHISPER-LICENSE", "LLAMA-LICENSE", "FluidAudio"]:
+    for name in ["MOONSHINE-LICENSE", "SHERPA-ONNX-LICENSE", "ONNXRUNTIME-LICENSE", "WHISPER-LICENSE", "LLAMA-LICENSE", "CrispASR-LICENSE", "CrispASR-THIRD-PARTY-NOTICES", "FluidAudio"]:
         require((app / (name + ".txt")).exists(), f"Missing license {name}")
     expected = {
         "NSPrivacyAccessedAPICategoryUserDefaults": "CA92.1",
@@ -69,7 +69,7 @@ def check(app, distribution):
         "NSPrivacyAccessedAPICategorySystemBootTime": "35F9.1"
     }
     manifests = [app / "PrivacyInfo.xcprivacy"]
-    manifests += [app / "Frameworks" / (name + ".framework") / "PrivacyInfo.xcprivacy" for name in ["Moonshine", "whisper", "llama"]]
+    manifests += [app / "Frameworks" / (name + ".framework") / "PrivacyInfo.xcprivacy" for name in ["Moonshine", "whisper", "llama", "crispasr"]]
     for manifest in manifests:
         privacy = read_plist(manifest)
         require(privacy.get("NSPrivacyTracking") is False, f"Unexpected tracking: {manifest}")

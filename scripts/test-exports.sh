@@ -10,6 +10,8 @@ xcrun swiftc -g -parse-as-library -module-cache-path "$test_dir/cache" iScribr/T
 "$test_dir/test-transcript-document"
 xcrun swiftc -g -parse-as-library -module-cache-path "$test_dir/cache" iScribr/TranscriptModels.swift "$test_dir/Errors.swift" iScribr/TranscriptDocument.swift iScribr/SubtitleAlignment.swift tests/SubtitleAlignmentTests.swift -o "$test_dir/test-subtitle-alignment"
 "$test_dir/test-subtitle-alignment"
+xcrun swiftc -parse-as-library -module-cache-path "$test_dir/cache" iScribr/TranscriptModels.swift iScribr/FileCheckpoint.swift tests/FileCheckpointTests.swift -o "$test_dir/test-file-checkpoints"
+"$test_dir/test-file-checkpoints" "$test_dir"
 python3 - "$test_dir" <<'PY'
 import zipfile,sys,unicodedata
 from pathlib import Path

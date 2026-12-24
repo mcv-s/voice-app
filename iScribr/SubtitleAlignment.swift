@@ -11,6 +11,11 @@ struct AlignmentToken {
 enum SubtitleAlignment {
     /// Token times come from Whisper's audio alignment, never from distributing text over a duration.
     static func words(tokens: [AlignmentToken], samples: [Float], offset: Double, duration: Double) -> [TranscriptWord] {
+        words(tokens: tokens, speechRegions: speechRegions(samples), offset: offset, duration: duration)
+    }
+
+    static func words(tokens: [AlignmentToken], speechRegions regions: [ClosedRange<Double>],
+                      offset: Double, duration: Double) -> [TranscriptWord] {
         var groups: [[AlignmentToken]] = []
         for token in tokens {
             if token.bytes.first == 32 || groups.isEmpty { groups.append([token]) }
@@ -42,7 +47,6 @@ enum SubtitleAlignment {
                 words[index].start = start
             }
         }
-        let regions = speechRegions(samples)
         let locations = words.indices.map { anchors[$0] ?? (words[$0].start + words[$0].end) / 2 }
         let assignments = locations.map { anchor in regions.indices.min { distance(anchor, regions[$0]) < distance(anchor, regions[$1]) } }
         for index in words.indices {

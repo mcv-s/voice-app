@@ -65,6 +65,15 @@ if catalog.exists():
     previous = next((m for m in json.loads(catalog.read_text()) if m['id'] == 'senseVoice'), {})
     if 'neuralEngineFiles' in previous:
         next(m for m in out if m['id'] == 'senseVoice')['neuralEngineFiles'] = previous['neuralEngineFiles']
+for identifier, title, suffix, quantization, detail in [
+    ('cohereTranscribe2', 'Cohere Transcribe 2 (2B)', '', 'q4_k', 'High-accuracy multilingual transcription for 14 languages.'),
+    ('cohereTranscribe2Nano', 'Cohere Transcribe 2 Nano (450M)', '-nano', 'Smaller multilingual transcription model for 14 languages.'),
+]:
+    repo = f'cohere-transcribe-2.0{suffix}'
+    model = hf(identifier, title, 'crispasr', f'cstr/{repo}-GGUF',
+               {'model': f'cohere-transcribe-2{suffix}-{quantization}.gguf'}, detail=detail, feature=0)
+    model.update(source=f'https://huggingface.co/CohereLabs/{repo}', license='Apache-2.0')
+    out.append(model)
 # Local language model, separate from the speech engines.
 repo='bartowski/SmolLM2-360M-Instruct-GGUF'
 name='SmolLM2-360M-Instruct-Q4_K_M.gguf'

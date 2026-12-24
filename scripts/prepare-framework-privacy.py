@@ -4,7 +4,7 @@ from pathlib import Path
 import shutil
 
 root = Path(__file__).resolve().parent.parent
-for package, name in [("MoonshineIsolated", "Moonshine"), ("whisper", "whisper"), ("llama", "llama")]:
+for package, name in [("MoonshineIsolated", "Moonshine"), ("whisper", "whisper"), ("llama", "llama"), ("crispasr", "crispasr")]:
     frameworks = list((root / "Frameworks" / f"{package}.xcframework").glob(f"*/{name}.framework"))
     if not frameworks:
         raise SystemExit(f"Missing {package}.xcframework; run its setup script first.")

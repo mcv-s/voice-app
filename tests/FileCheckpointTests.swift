@@ -1,0 +1,70 @@
+import Foundation
+
+enum CaptionModel: String, Codable, Sendable { case whisper, fastConformer }
+enum CaptionError: Error { case message(String) }
+struct FileTranscription {
+    let text: String
+    let cues: [TranscriptCue]
+    let duration: Double
+}
+
+@main
+enum FileCheckpointTests {
+    static func main() throws {
+        let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+        let journal = root.appendingPathComponent("checkpoint.json")
+        let legacy = root.appendingPathComponent("legacy.json")
+        let empty = FileTranscriptionCheckpoint(model: .whisper, nextSample: 0, totalSamples: 64_000, cues: [])
+        let timedWord = TranscriptWord(start: 0.25, end: 0.75, text: "Hello", confidence: 0.95)
+        let first = TranscriptCue(start: 0.25, end: 0.75, text: "Hello", words: [timedWord])
+        let last = TranscriptCue(start: 2, end: 3, text: "Good morning", speaker: 1)
+
+        let files = FileManager.default
+        try files.createDirectory(at: journal, withIntermediateDirectories: true)
+        let emptyPosition = try FileCheckpointStore.position(journal, model: .whisper)
+        precondition(emptyPosition == nil)
+
+        let journalWriter = try FileCheckpointStore.Writer(journal, resume: empty, segmented: true)
+        var progress = FileTranscriptionProgress(empty)
+        try progress.commit([first], through: 16_000, language: "en", writer: journalWriter)
+        let firstWindow = journal.appendingPathComponent("16000.json")
+        let originalWindow = try Data(contentsOf: firstWindow)
+        try Data("{ incomplete write".utf8).write(to: journal.appendingPathComponent(".interrupted-write"))
+        let initialRecovery = try FileCheckpointStore.load(journal, model: .whisper)!
+        precondition(initialRecovery.cues == [first] && initialRecovery.nextSample == 16_000)
+        precondition(initialRecovery.detectedLanguage == "en")
+
+        let resumedWriter = try FileCheckpointStore.Writer(journal, resume: initialRecovery, segmented: true)
+        var resumed = FileTranscriptionProgress(initialRecovery)
+        try resumed.commit([], through: 32_000, writer: resumedWriter)
+        try resumed.commit([last], through: 64_000, writer: resumedWriter)
+        let recovery = try FileCheckpointStore.load(journal, model: .whisper)!
+        let position = try FileCheckpointStore.position(journal, model: .whisper)!
+        precondition(recovery.nextSample == 64_000 && position.fraction == 1)
+        precondition(recovery.cues == [first, last] && recovery.detectedLanguage == "en")
+        precondition(recovery.text == resumed.result(duration: 4).text)
+        let currentWindow = try Data(contentsOf: firstWindow)
+        precondition(originalWindow == currentWindow)
+        let foreignModel = try FileCheckpointStore.load(journal, model: .fastConformer)
+        precondition(foreignModel == nil)
+
+        try files.removeItem(at: journal.appendingPathComponent("32000.json"))
+        do {
+            _ = try FileCheckpointStore.load(journal, model: .whisper)
+            preconditionFailure("Recovery accepted a gap in committed audio")
+        } catch is CaptionError {}
+
+        let legacyJSON = """
+        {"model":"whisper","nextSample":16000,"totalSamples":64000,"cues":[{"start":0,"end":1,"text":"Hello"}]}
+        """
+        try Data(legacyJSON.utf8).write(to: legacy)
+        let legacyRecovery = try FileCheckpointStore.load(legacy, model: .whisper)!
+        precondition(legacyRecovery.detectedLanguage == nil && legacyRecovery.text == "Hello")
+        let legacyWriter = try FileCheckpointStore.Writer(legacy, resume: legacyRecovery, segmented: true)
+        var legacyProgress = FileTranscriptionProgress(legacyRecovery)
+        try legacyProgress.commit([last], through: 64_000, writer: legacyWriter)
+        let legacyResult = try FileCheckpointStore.load(legacy, model: .whisper)!
+        precondition(legacyResult.cues == legacyRecovery.cues + [last] && legacyResult.nextSample == 64_000)
+        print("PASS: atomic checkpoint windows, interrupted writes, silence, timing, recovery continuity, model isolation, and legacy checkpoints")
+    }
+}

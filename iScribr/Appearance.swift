@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import AudioToolbox
 
 enum TranscriptTypography {
     static func font(size: Double, family: String, bold: Bool, italic: Bool) -> Font {
@@ -56,14 +57,38 @@ struct BetaPage: View {
     }
 }
 
-struct ListeningModeMenu: View {
+struct ListeningModeButton: View {
     @EnvironmentObject private var store: VoiceStore
+    @AppStorage("didExplainListeningToggle") private var didExplain = false
+    @State private var showingHelp = false
+
+    private static let sound: SystemSoundID? = {
+        guard let url = Bundle.main.url(forResource: "ListeningMode", withExtension: "wav") else { return nil }
+        var id: SystemSoundID = 0
+        return AudioServicesCreateSystemSoundID(url as CFURL, &id) == noErr ? id : nil
+    }()
+
     var body: some View {
-        Menu {
-            Button { store.ambientListening = false } label: { Label("Conversation", systemImage: store.ambientListening ? "person.wave.2" : "checkmark") }
-            Button { store.ambientListening = true } label: { Label("Ambient", systemImage: store.ambientListening ? "checkmark" : "ear") }
-        } label: { Label(store.ambientListening ? "Ambient" : "Conversation", systemImage: store.ambientListening ? "ear" : "person.wave.2").font(.caption) }
-            .accessibilityLabel("Listening mode: " + (store.ambientListening ? "Ambient" : "Conversation"))
+        Button {
+            store.ambientListening.toggle()
+            if let sound = Self.sound { AudioServicesPlaySystemSound(sound) }
+            if !didExplain { didExplain = true; showingHelp = true }
+        } label: {
+            Label(store.ambientListening ? "Ambient" : "Conversation",
+                  systemImage: store.ambientListening ? "ear" : "person.2")
+                .labelStyle(.iconOnly).frame(minWidth: 32, minHeight: 44).contentShape(Rectangle())
+        }
+        .accessibilityHint("Switches between ambient and conversation listening")
+        .popover(isPresented: $showingHelp, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Listening mode").font(.headline)
+                Text("Conversation is for nearby voices. Ambient boosts quieter, more distant voices and picks up more background sound.")
+                    .font(.subheadline)
+                Button("Got it") { showingHelp = false }.buttonStyle(.bordered)
+            }
+            .padding().frame(idealWidth: 280, maxWidth: 310)
+            .presentationCompactAdaptation(.popover)
+        }
     }
 }
 struct ListeningModeOptions: View {

@@ -49,6 +49,8 @@
 			<key>LSItemContentTypes</key>
 			<array>
 				<string>public.audio</string>
+				<string>public.audiovisual-content</string>
+				<string>public.data</string>
 				<string>public.mpeg-4-audio</string>
 				<string>public.mp3</string>
 				<string>com.microsoft.waveform-audio</string>
@@ -57,6 +59,11 @@
 				<string>com.apple.quicktime-movie</string>
 			</array>
 		</dict>
+	</array>
+	<key>UISupportedInterfaceOrientations</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationPortraitUpsideDown</string>
 	</array>
 	<key>UISupportedInterfaceOrientations~ipad</key>
 	<array>

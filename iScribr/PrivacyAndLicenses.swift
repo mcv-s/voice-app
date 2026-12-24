@@ -8,6 +8,8 @@ struct PrivacyAndLicensesPage: View {
         ("Moonshine", "MOONSHINE-LICENSE.txt"),
         ("Whisper", "WHISPER-LICENSE.txt"),
         ("llama.cpp", "LLAMA-LICENSE.txt"),
+        ("CrispASR", "CrispASR-LICENSE.txt"),
+        ("CrispASR third-party notices", "CrispASR-THIRD-PARTY-NOTICES.txt"),
         ("FluidAudio", "FluidAudio.txt"),
         ("Apache model license", "MODEL-APACHE-2.0.txt")
     ]

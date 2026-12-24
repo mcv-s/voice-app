@@ -2,15 +2,17 @@ import Foundation
 import Combine
 
 /// Append-only revisions avoid replacing another device's library with an empty
-/// library after reinstall. Previous revisions and audio are never pruned.
+/// library after reinstall. Revisions and audio are retained until Recently Deleted is cleared.
 struct CloudRecording: Codable {
     var transcript: Transcript
     var deleted: Bool
     var modified: Date
     var revision: UUID
+    var cleared: Bool?
 
     func isNewer(than other: CloudRecording) -> Bool {
-        modified == other.modified ? revision.uuidString > other.revision.uuidString : modified > other.modified
+        if (cleared == true) != (other.cleared == true) { return cleared == true }
+        return modified == other.modified ? revision.uuidString > other.revision.uuidString : modified > other.modified
     }
 
     static func payload(_ transcript: Transcript, deleted: Bool) throws -> Data {
@@ -80,6 +82,7 @@ final class ICloudSync: ObservableObject {
             var changed = false
             for (items, removed) in [(recordings, false), (deleted, true)] {
                 for item in items {
+                    guard !isRecordingCleared(item.id) else { continue }
                     if let old = entries[item.id], try CloudRecording.payload(old.transcript, deleted: old.deleted) == CloudRecording.payload(item, deleted: removed) { continue }
                     entries[item.id] = CloudRecording(transcript: item, deleted: removed, modified: Date(), revision: UUID())
                     changed = true
@@ -87,6 +90,27 @@ final class ICloudSync: ObservableObject {
             }
             if changed { try saveState(); syncNow() }
         } catch { status = "Couldn't prepare iCloud backup: " + error.localizedDescription }
+    }
+
+    var clearedRecordings: [Transcript] {
+        entries.values.filter { $0.cleared == true }.map(\.transcript)
+    }
+
+    func isRecordingCleared(_ id: UUID) -> Bool { entries[id]?.cleared == true }
+    func recordingDeletionDate(_ id: UUID) -> Date? {
+        guard let entry = entries[id], entry.deleted else { return nil }
+        return entry.transcript.deletedAt ?? entry.modified
+    }
+
+    func clearRecordings(_ recordings: [Transcript]) throws {
+        let previous = entries
+        for item in recordings where !isRecordingCleared(item.id) {
+            let marker = Transcript(id: item.id, text: "", audioFile: item.audioFile, duration: 0)
+            entries[item.id] = CloudRecording(transcript: marker, deleted: true, modified: .now, revision: UUID(), cleared: true)
+        }
+        do { try saveState() }
+        catch { entries = previous; throw error }
+        syncNow()
     }
 
     private func saveState() throws {
@@ -108,7 +132,7 @@ final class ICloudSync: ObservableObject {
                 let snapshot = Array(self.entries.values)
                 let account = self.accountGeneration
                 do {
-                    let result = try await self.worker.sync(snapshot, directory: self.directory, discovered: self.discovered)
+                    let result = try await self.worker.sync(snapshot, directory: self.directory, discovered: self.discovered, accountGeneration: account)
                     guard !self.suspended else { break }
                     guard account == self.accountGeneration else { self.requested = true; continue }
                     var restored = false
@@ -118,7 +142,8 @@ final class ICloudSync: ObservableObject {
                     }
                     if restored {
                         try self.saveState()
-                        let all = self.entries.values.sorted { $0.transcript.date > $1.transcript.date }
+                        let all = self.entries.values.filter { $0.cleared != true }
+                            .sorted { ($0.deleted ? $0.modified : $0.transcript.date) > ($1.deleted ? $1.modified : $1.transcript.date) }
                         self.onRestore?(all.filter { !$0.deleted }.map(\.transcript), all.filter(\.deleted).map(\.transcript))
                     }
                     self.status = result.status
@@ -151,8 +176,13 @@ struct CloudSyncResult {
 actor ICloudFileWorker {
     private let manager = FileManager.default
     static let containerIdentifier = "iCloud.com.iscribr.app"
+    private var historyDirectory: URL?
+    private var historyAccountGeneration = 0
+    private var readRevisions: Set<URL> = []
+    private var newestRemote: [UUID: CloudRecording] = [:]
 
-    func sync(_ local: [CloudRecording], directory: URL, discovered: [URL], testRoot: URL? = nil) throws -> CloudSyncResult {
+    func sync(_ local: [CloudRecording], directory: URL, discovered: [URL], testRoot: URL? = nil,
+              accountGeneration: Int = 0) throws -> CloudSyncResult {
         guard let root = testRoot ?? manager.url(forUbiquityContainerIdentifier: Self.containerIdentifier)?.appendingPathComponent("Documents", isDirectory: true) else {
             return CloudSyncResult(entries: [], status: "iCloud unavailable. Turn on iCloud Drive for iScribr in iOS Settings. Files are saved on this device.")
         }
@@ -161,28 +191,57 @@ actor ICloudFileWorker {
         try manager.createDirectory(at: records, withIntermediateDirectories: true)
         try manager.createDirectory(at: audio, withIntermediateDirectories: true)
         var pending = false
-        var latest: [UUID: CloudRecording] = [:]
         // Query results include files that have not yet materialized on disk.
         let visible = try manager.contentsOfDirectory(at: records, includingPropertiesForKeys: nil)
-        let urls = Set(visible + discovered.filter { $0.path.hasPrefix(records.path + "/") })
-        for url in urls where url.pathExtension == "json" {
-            guard try available(url) else { pending = true; continue }
-            let entry = try JSONDecoder().decode(CloudRecording.self, from: read(url))
-            if let old = latest[entry.transcript.id], !entry.isNewer(than: old) { continue }
-            latest[entry.transcript.id] = entry
+        let urls = Set((visible + discovered.filter { $0.path.hasPrefix(records.path + "/") })
+            .map(materialURL).filter { $0.pathExtension == "json" })
+        // Revision paths are immutable. Keep only each recording's winning
+        // revision in memory, and retry unavailable files on the next sync.
+        if historyDirectory != records || historyAccountGeneration != accountGeneration || !readRevisions.isSubset(of: urls) {
+            historyDirectory = records
+            historyAccountGeneration = accountGeneration
+            readRevisions = []
+            newestRemote = [:]
         }
+        for url in urls.subtracting(readRevisions) {
+            guard try cloudFileReady(url) else { pending = true; continue }
+            let entry = try JSONDecoder().decode(CloudRecording.self, from: read(url))
+            readRevisions.insert(url)
+            if let old = newestRemote[entry.transcript.id], !entry.isNewer(than: old) { continue }
+            newestRemote[entry.transcript.id] = entry
+        }
+        var latest = newestRemote
         for entry in local {
+            if let old = latest[entry.transcript.id], old.cleared == true, !entry.isNewer(than: old) { continue }
             // Each revision has a unique path; concurrent edits never overwrite files.
             let url = records.appendingPathComponent(entry.transcript.id.uuidString + "-" + entry.revision.uuidString + ".json")
-            if !urls.contains(url), !manager.fileExists(atPath: url.path) { try write(JSONEncoder().encode(entry), to: url) }
+            if !urls.contains(url), !cloudFileExists(url) { try write(JSONEncoder().encode(entry), to: url) }
             if let old = latest[entry.transcript.id], !entry.isNewer(than: old) { continue }
             latest[entry.transcript.id] = entry
         }
         // Readable files live beside the lossless JSON revision history in Files.
         let transcripts = root.appendingPathComponent("Transcripts", isDirectory: true)
         try manager.createDirectory(at: transcripts, withIntermediateDirectories: true)
+        let retainedAudio = Set(latest.values.filter { $0.cleared != true }.compactMap { $0.transcript.audioFile })
+        var clearedAudio = Set<String>()
+        let revisionURLs = Dictionary(grouping: urls) { UUID(uuidString: String($0.lastPathComponent.prefix(36))) }
         for entry in latest.values {
             let url = transcripts.appendingPathComponent(entry.transcript.id.uuidString + ".md")
+            if entry.cleared == true {
+                // The marker is already on disk. Older revisions may arrive later from an offline device.
+                let markerName = entry.transcript.id.uuidString + "-" + entry.revision.uuidString + ".json"
+                for old in revisionURLs[entry.transcript.id, default: []] where old.lastPathComponent != markerName {
+                    try removeCloudFile(old)
+                }
+                try removeCloudFile(url)
+                if let name = entry.transcript.audioFile, name == URL(fileURLWithPath: name).lastPathComponent,
+                   !retainedAudio.contains(name) {
+                    clearedAudio.insert(name)
+                    try removeCloudFile(audio.appendingPathComponent(name))
+                    try removeCloudFile(directory.appendingPathComponent("Recordings").appendingPathComponent(name))
+                }
+                continue
+            }
             let data = Data(Self.markdown(entry).utf8)
             if manager.fileExists(atPath: url.path) {
                 guard try available(url) else { pending = true; continue }
@@ -198,7 +257,9 @@ actor ICloudFileWorker {
             try manager.createDirectory(at: destination, withIntermediateDirectories: true)
             if manager.fileExists(atPath: source.path) {
                 for url in try manager.contentsOfDirectory(at: source, includingPropertiesForKeys: [.isRegularFileKey]) {
-                    guard !active.contains(url.lastPathComponent), try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { continue }
+                    guard !active.contains(url.lastPathComponent),
+                          folder != "Recordings" || !clearedAudio.contains(url.lastPathComponent),
+                          try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { continue }
                     let target = destination.appendingPathComponent(url.lastPathComponent)
                     if !discovered.contains(target), !manager.fileExists(atPath: target.path), !manager.fileExists(atPath: destination.appendingPathComponent("." + url.lastPathComponent + ".icloud").path) { try coordinated(target, writing: true) { try self.copyAtomically(from: url, to: $0) } }
                 }
@@ -206,6 +267,7 @@ actor ICloudFileWorker {
             let remote = try manager.contentsOfDirectory(at: destination, includingPropertiesForKeys: nil)
             let known = Set(remote + discovered.filter { $0.deletingLastPathComponent().path == destination.path })
             for url in known where !url.lastPathComponent.hasPrefix(".") {
+                guard folder != "Recordings" || !clearedAudio.contains(url.lastPathComponent) else { continue }
                 let target = source.appendingPathComponent(url.lastPathComponent)
                 guard !manager.fileExists(atPath: target.path) else { continue }
                 guard try available(url) else { pending = true; continue }
@@ -213,7 +275,7 @@ actor ICloudFileWorker {
                 try coordinated(url, writing: false) { try self.copyAtomically(from: $0, to: target) }
             }
         }
-        for entry in latest.values {
+        for entry in latest.values where entry.cleared != true {
             if let name = entry.transcript.audioFile, name == URL(fileURLWithPath: name).lastPathComponent,
                !manager.fileExists(atPath: directory.appendingPathComponent("Recordings").appendingPathComponent(name).path) { pending = true }
         }
@@ -286,10 +348,13 @@ struct CloudUploadRevision: Codable, Sendable {
     let modified: Date
     let revision: UUID
     let restoredDeletion: Date?
+    var trashPayload: Data?
+    var cleared: Bool?
 
     private var deletionEpoch: Date { payload == nil ? modified : restoredDeletion ?? .distantPast }
 
     func supersedes(_ other: Self) -> Bool {
+        if (cleared == true) != (other.cleared == true) { return cleared == true }
         // Compare deletion history before clocks. A device editing an older
         // copy cannot undo a deletion or replace a newer, explicit restore.
         if deletionEpoch != other.deletionEpoch { return deletionEpoch > other.deletionEpoch }
@@ -329,7 +394,7 @@ extension ICloudFileWorker {
             }) else { continue }
             let cloudFile = media.appendingPathComponent(winner.file)
             let localFile = directory.appendingPathComponent(winner.file)
-            if winner.payload != nil {
+            if winner.payload != nil || winner.trashPayload != nil {
                 if !cloudFileExists(cloudFile), manager.fileExists(atPath: localFile.path) {
                     try coordinated(cloudFile, writing: true) { target in
                         if !self.cloudFileExists(target) { try self.copyAtomically(from: localFile, to: target) }
@@ -345,12 +410,13 @@ extension ICloudFileWorker {
             }
             let url = records.appendingPathComponent(id.uuidString + "-" + winner.revision.uuidString + ".json")
             if !cloudFileExists(url) { try write(JSONEncoder().encode(winner), to: url) }
-            if winner.payload == nil {
+            if winner.payload == nil && winner.trashPayload == nil {
                 // Publish the deletion before purging older metadata and media.
                 for file in Set(revisions.map { $0.1.file } + [winner.file]) {
                     try removeCloudFile(media.appendingPathComponent(file))
                 }
-                for (old, entry) in revisions where entry.payload != nil && winner.supersedes(entry) {
+                if winner.cleared == true { try removeCloudFile(localFile) }
+                for (old, entry) in revisions where (entry.payload != nil || entry.trashPayload != nil) && winner.supersedes(entry) {
                     try removeCloudFile(old)
                 }
             }

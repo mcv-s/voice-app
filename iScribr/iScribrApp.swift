@@ -12,13 +12,23 @@ struct iScribrApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView().overlay { if splash { ZStack { VoiceTheme.background.ignoresSafeArea(); VStack(spacing: 20) { Image("iScribrMark").resizable().scaledToFit().frame(width: 110, height: 110); Text("iScribr").font(.largeTitle.bold()); ProgressView() } } } }.task { try? await Task.sleep(nanoseconds: 600_000_000); splash = false }.environmentObject(store).preferredColorScheme(appearance == "dark" ? .dark : appearance == "light" ? .light : nil)
+                .modifier(PortraitFlip())
                 .onChange(of: scenePhase) { phase in
                     if phase == .active {
+                        store.expireRecentlyDeleted()
                         store.cloudSync.syncNow()
                         store.uploads.refreshCloud()
                         store.models.prepareNeuralEngine(for: UploadPreferences.model)
                         store.uploads.resumeProcessing()
                         Task { await store.uploads.receiveSharedImports() }
+                    }
+                }
+                .task(id: scenePhase) {
+                    guard scenePhase == .active else { return }
+                    while !Task.isCancelled {
+                        do { try await Task.sleep(nanoseconds: 60_000_000_000) }
+                        catch { return }
+                        store.expireRecentlyDeleted()
                     }
                 }
                 .task {

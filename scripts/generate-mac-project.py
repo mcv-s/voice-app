@@ -4,10 +4,10 @@ from pathlib import Path
 import hashlib
 
 def ident(value): return hashlib.sha1(value.encode()).hexdigest()[:24].upper()
-shared=['AppStoragePaths','TranscriptModels','ExportBuilder','ZIPArchive','TranscriptDocument','SubtitleAlignment','SubtitleQualityReview','ModelLibrary','ModelStatusIcon','UploadTypes','ICloudSync','FileTranscriber','FileCheckpoint','TranscriptRefiner','CaptionEngine','CaptionError','StreamingRecognizer','MoonshineRecognizer','ParakeetEOURecognizer','SenseVoiceNeuralRecognizer','OfflineRecognizer','CaptionFormatter','TranscriptionProgressView','PlaybackGain','MediaPlayback','Vendor/FluidAudio/AudioMelSpectrogram','Vendor/FluidAudio/RnntDecoder','Vendor/FluidAudio/Tokenizer']
+shared=['AppStoragePaths','TranscriptModels','ExportBuilder','ZIPArchive','TranscriptDocument','SubtitleAlignment','SubtitleQualityReview','ModelLibrary','ModelStatusIcon','GGUFSpeechRecognizer','LinkedModelView','UploadTypes','ICloudSync','FileTranscriber','FileCheckpoint','TranscriptRefiner','CaptionEngine','CaptionError','StreamingRecognizer','MoonshineRecognizer','ParakeetEOURecognizer','SenseVoiceNeuralRecognizer','OfflineRecognizer','CaptionFormatter','TranscriptionProgressView','PlaybackGain','MediaPlayback','Vendor/FluidAudio/AudioMelSpectrogram','Vendor/FluidAudio/RnntDecoder','Vendor/FluidAudio/Tokenizer']
 sources=['iScribr/'+p+'.swift' for p in shared]
 resources=['iScribr/ModelCatalog.json','iScribr/Licenses']
-frameworks=['Frameworks/whisper.xcframework','Frameworks/MacRuntime/Moonshine.framework']
+frameworks=['Frameworks/whisper.xcframework','Frameworks/crispasr.xcframework','Frameworks/MacRuntime/Moonshine.framework']
 objects=[]
 def obj(name,body):
  key=ident(name); objects.append(f'{key} = {{ {body} }};'); return key

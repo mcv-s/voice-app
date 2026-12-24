@@ -56,6 +56,31 @@ struct ICloudSyncTests {
         try check(try fm.contentsOfDirectory(atPath: cloud.appendingPathComponent("History").path).count == count)
         print("PASS: libraries merge without dropping recordings; repeated sync is idempotent")
 
+        let recordingHistory = cloud.appendingPathComponent("History")
+        let latestURL = recordingHistory.appendingPathComponent("\(id.uuidString)-\(undo.revision.uuidString).json")
+        let latestData = try Data(contentsOf: latestURL)
+        try fm.removeItem(at: latestURL)
+        let rescanned = try await worker.sync([], directory: third, discovered: [], testRoot: cloud)
+        precondition(rescanned.entries.first(where: { $0.transcript.id == id })?.deleted == true)
+        try latestData.write(to: latestURL, options: .atomic)
+        let reappeared = try await worker.sync([], directory: third, discovered: [], testRoot: cloud)
+        precondition(reappeared.entries.first(where: { $0.transcript.id == id })?.deleted == false)
+        print("PASS: cached history is rebuilt when a previously read revision disappears")
+
+        let marker = CloudRecording(transcript: Transcript(id: id, text: "", audioFile: audioName, duration: 0),
+                                    deleted: true, modified: Date(timeIntervalSince1970: 250), revision: UUID(), cleared: true)
+        _ = try await worker.sync([marker], directory: second, discovered: [], testRoot: cloud)
+        let afterClear = try await worker.sync([undo], directory: first, discovered: [], testRoot: cloud)
+        precondition(afterClear.entries.first(where: { $0.transcript.id == id })?.cleared == true)
+        precondition(afterClear.entries.contains { $0.transcript.id == another.transcript.id })
+        try check(try fm.contentsOfDirectory(atPath: recordingHistory.path)
+            .filter { $0.hasPrefix(id.uuidString) } == ["\(id.uuidString)-\(marker.revision.uuidString).json"])
+        for directory in [cloud, first, second] {
+            precondition(!fm.fileExists(atPath: directory.appendingPathComponent("Recordings/" + audioName).path))
+        }
+        precondition(!fm.fileExists(atPath: cloud.appendingPathComponent("Transcripts/\(id.uuidString).md").path))
+        print("PASS: clearing a recording removes audio and transcript revisions and beats a stale restore")
+
         let activeID = UUID(), activeName = UUID().uuidString + ".caf"
         try audio.write(to: first.appendingPathComponent("Recordings/" + activeName))
         var active = CloudRecording(transcript: Transcript(id: activeID, text: "In progress", audioFile: activeName, unfinished: true, duration: 1), deleted: false, modified: Date(timeIntervalSince1970: 500), revision: UUID())
@@ -104,13 +129,33 @@ struct ICloudSyncTests {
         precondition(afterUploadUndo.first?.revision == uploadUndo.revision)
         print("PASS: uploads restore on a second device; deletion purges originals and transcripts; undo restores both")
 
+        let recoverableDeletion = CloudUploadRevision(id: uploadID, file: uploadName, payload: nil,
+            modified: Date(timeIntervalSince1970: 60), revision: UUID(), restoredDeletion: nil,
+            trashPayload: uploaded.payload)
+        _ = try await worker.syncUploads([recoverableDeletion], directory: uploadsA, testRoot: cloud)
+        let recoveredTrash = try await worker.syncUploads([], directory: uploadsB, testRoot: cloud)
+        precondition(recoveredTrash.first?.revision == recoverableDeletion.revision)
+        precondition(recoveredTrash.first?.trashPayload == uploaded.payload)
+        try check(try Data(contentsOf: uploadsB.appendingPathComponent(uploadName)) == audio)
+        let clearedUpload = CloudUploadRevision(id: uploadID, file: uploadName, payload: nil,
+            modified: Date(timeIntervalSince1970: 61), revision: UUID(), restoredDeletion: nil, cleared: true)
+        _ = try await worker.syncUploads([clearedUpload], directory: uploadsA, testRoot: cloud)
+        let staleRestore = CloudUploadRevision(id: uploadID, file: uploadName, payload: uploaded.payload,
+            modified: Date(timeIntervalSince1970: 70), revision: UUID(), restoredDeletion: recoverableDeletion.modified)
+        let afterUploadClear = try await worker.syncUploads([staleRestore], directory: uploadsB, testRoot: cloud)
+        precondition(afterUploadClear.first?.cleared == true)
+        for directory in [uploadsA, uploadsB, cloud.appendingPathComponent("Uploads")] {
+            precondition(!fm.fileExists(atPath: directory.appendingPathComponent(uploadName).path))
+        }
+        print("PASS: recently deleted uploads retain recoverable media until cleared and cannot be restored by a stale device")
+
         let corrupt = cloud.appendingPathComponent("History/corrupt.json")
         try Data("invalid".utf8).write(to: corrupt)
         do {
             _ = try await worker.sync([version], directory: first, discovered: [], testRoot: cloud)
             preconditionFailure("Corrupt metadata must be reported")
         } catch {
-            try check(try Data(contentsOf: first.appendingPathComponent("Recordings/" + audioName)) == audio)
+            try check(try Data(contentsOf: first.appendingPathComponent("Recordings/" + activeName)) == audio)
         }
         print("PASS: corrupt cloud metadata reports failure and leaves local audio intact")
 
@@ -123,7 +168,12 @@ struct ICloudSyncTests {
             let data = try! Data(contentsOf: controllerDirectory.appendingPathComponent("icloud-state.json"))
             let saved = try! JSONDecoder().decode([CloudRecording].self, from: data)
             precondition(saved.count == 1 && saved[0].deleted)
+            try! sync.clearRecordings([version.transcript])
+            let reopened = ICloudSync(directory: controllerDirectory)
+            reopened.update(recordings: [version.transcript], deleted: [])
+            precondition(reopened.isRecordingCleared(id))
+            precondition(reopened.clearedRecordings.first?.text == "")
         }
-        print("PASS: local deletion state is durably queued before network sync")
+        print("PASS: local deletion and clear state are durably queued before network sync")
     }
 }

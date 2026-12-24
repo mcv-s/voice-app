@@ -22,6 +22,8 @@ actor StreamingRecognizer {
     private var recognizer: OpaquePointer?
     private var stream: OpaquePointer?
     private var committed: [RecognitionLine] = []
+    private var segment = 0
+    private var lastPartial = ""
     private var acceptedFrames = 0
     private var segmentStart = 0
     private var finished = false
@@ -31,7 +33,7 @@ actor StreamingRecognizer {
         if let stream { SherpaOnnxDestroyOnlineStream(stream) }
         stream = SherpaOnnxCreateOnlineStream(recognizer)
         guard stream != nil else { throw CaptionError.message("Couldn't create the caption stream.") }
-        committed = []; finished = false; acceptedFrames = 0; segmentStart = 0
+        committed = []; segment = 0; lastPartial = ""; finished = false; acceptedFrames = 0; segmentStart = 0
     }
 
     private func load(model: CaptionModel) throws {
@@ -64,7 +66,7 @@ actor StreamingRecognizer {
         guard recognizer != nil else { throw CaptionError.message("Couldn't load the streaming caption model.") }
     }
 
-    func accept(_ samples: [Float], final: Bool = false) throws -> CaptionResult {
+    func accept(_ samples: [Float], final: Bool = false, incremental: Bool = false) throws -> CaptionResult {
         guard let recognizer, let stream, !finished else { throw CaptionError.message("No active caption stream.") }
         let start = Date()
         acceptedFrames += samples.count
@@ -79,22 +81,31 @@ actor StreamingRecognizer {
             finished = true
         }
         while SherpaOnnxIsOnlineStreamReady(recognizer, stream) != 0 {
+            try Task.checkCancellation()
             SherpaOnnxDecodeOnlineStream(recognizer, stream)
         }
+        try Task.checkCancellation()
         guard let result = SherpaOnnxGetOnlineStreamResult(recognizer, stream) else { throw CaptionError.message("Couldn't read captions.") }
         let partial = result.pointee.text.map { String(cString: $0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
         SherpaOnnxDestroyOnlineRecognizerResult(result)
         let endpoint = !final && SherpaOnnxOnlineStreamIsEndpoint(recognizer, stream) != 0
-        let line = RecognitionLine(id: "stream-\(committed.count)", text: partial,
+        if !partial.isEmpty { lastPartial = partial }
+        let visible = incremental && (endpoint || final) && partial.isEmpty ? lastPartial : partial
+        let line = RecognitionLine(id: "stream-\(segment)", text: visible,
                                    start: Double(segmentStart) / 16000, end: Double(acceptedFrames) / 16000,
                                    complete: endpoint || final)
-        let lines = committed + (partial.isEmpty ? [] : [line])
+        let update = visible.isEmpty ? [] : [line]
+        let lines = incremental ? update : committed + update
         if endpoint {
-            if !partial.isEmpty { committed.append(line) }
+            if !visible.isEmpty {
+                segment += 1
+                if !incremental { committed.append(line) }
+            }
             segmentStart = acceptedFrames
+            lastPartial = ""
             SherpaOnnxOnlineStreamReset(recognizer, stream)
         }
-        return CaptionResult(text: lines.map(\.text).joined(separator: "\n"), decodeSeconds: Date().timeIntervalSince(start), lines: lines)
+        return CaptionResult(text: incremental ? "" : lines.map(\.text).joined(separator: "\n"), decodeSeconds: Date().timeIntervalSince(start), lines: lines)
     }
 
     deinit {

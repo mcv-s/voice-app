@@ -25,7 +25,7 @@ final class AudioPlayback: ObservableObject {
         if playing { player.pause(); playing = false; ticker?.cancel(); return }
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback)
+            try session.setCategory(.playback, mode: .default)
             try session.setActive(true)
             if player.currentTime >= player.duration { player.currentTime = 0 }
             guard player.play() else { throw CaptionError.message("Audio playback couldn't start.") }

@@ -39,7 +39,7 @@ actor ParakeetEOURecognizer {
     private var lines: [RecognitionLine] = []
     private var processedFrames = 0
     private var lineStartFrame = 0
-    private var lineStartToken = 0
+    private var segment = 0
 
     func start(model: CaptionModel) async throws {
         guard #available(iOS 17, *), ModelCatalog.installed(model) else { throw CaptionError.message("Parakeet EOU needs iOS 17+ and a model download.") }
@@ -55,7 +55,7 @@ actor ParakeetEOURecognizer {
         decoder = RnntDecoder(decoderModel: predictor, jointModel: joint)
         tokenizer = try Tokenizer(vocabPath: root.appendingPathComponent("vocab.json"))
         try resetCaches()
-        audio = []; tokens = []; finished = false; lines = []; processedFrames = 0; lineStartFrame = 0; lineStartToken = 0
+        audio = []; tokens = []; finished = false; lines = []; processedFrames = 0; lineStartFrame = 0; segment = 0
     }
     private func loadEncoder(prefersAcceleration: Bool) throws {
         guard let encoderURL else { throw CaptionError.message("No active Parakeet stream.") }
@@ -90,7 +90,7 @@ actor ParakeetEOURecognizer {
 
     func resetStream() throws {
         try resetCaches(); decoder?.resetState()
-        audio = []; tokens = []; lines = []; processedFrames = 0; lineStartFrame = 0; lineStartToken = 0; finished = false
+        audio = []; tokens = []; lines = []; processedFrames = 0; lineStartFrame = 0; segment = 0; finished = false
     }
     private func resetCaches() throws {
         for (name, shape, type) in [
@@ -104,15 +104,17 @@ actor ParakeetEOURecognizer {
             caches[name] = array
         }
     }
-    func accept(_ samples: [Float], final: Bool) async throws -> CaptionResult {
+    func accept(_ samples: [Float], final: Bool, incremental: Bool = false) async throws -> CaptionResult {
         guard encoder != nil, let decoder, let tokenizer, !finished else { throw CaptionError.message("No active Parakeet stream.") }
         let start = Date()
+        var updates: [RecognitionLine] = []
         audio.append(contentsOf: samples)
         if final { audio.append(contentsOf: [Float](repeating: 0, count: 16000)); finished = true }
         if audio.count >= 2560 {
             try loadEncoder(prefersAcceleration: await SpeechCompute.prefersNeuralEngine())
         }
         while audio.count >= 2560 {
+            try Task.checkCancellation()
             let chunk = Array(audio.prefix(2560))
             // This exported encoder expects 50% audio overlap (80-ms shift).
             audio.removeFirst(1280)
@@ -133,15 +135,19 @@ actor ParakeetEOURecognizer {
             let result = try decoder.decodeWithEOU(encoderOutput: encoded, validOutLen: 2)
             tokens.append(contentsOf: result.tokenIds)
             if result.eouDetected {
-                let line = RecognitionLine(id: "eou-\(lines.count)", text: tokenizer.decode(ids: Array(tokens.dropFirst(lineStartToken))), start: Double(lineStartFrame) / 16000, end: Double(processedFrames) / 16000, complete: true)
-                if !line.text.isEmpty { lines.append(line) }
-                lineStartFrame = processedFrames; lineStartToken = tokens.count
+                let line = RecognitionLine(id: "eou-\(segment)", text: tokenizer.decode(ids: tokens), start: Double(lineStartFrame) / 16000, end: Double(processedFrames) / 16000, complete: true)
+                if !line.text.isEmpty { updates.append(line); segment += 1 }
+                lineStartFrame = processedFrames
+                tokens.removeAll(keepingCapacity: true)
                 // Re-arm for the next speaker turn while retaining pending microphone audio.
                 try resetCaches(); decoder.resetState()
             }
         }
-        let partial = tokenizer.decode(ids: Array(tokens.dropFirst(lineStartToken)))
-        let visible = lines + (partial.isEmpty ? [] : [RecognitionLine(id: "eou-\(lines.count)", text: partial, start: Double(lineStartFrame) / 16000, end: Double(processedFrames) / 16000, complete: final)])
-        return CaptionResult(text: visible.map(\.text).joined(separator: "\n"), decodeSeconds: Date().timeIntervalSince(start), lines: visible)
+        if !incremental { lines.append(contentsOf: updates); updates = lines }
+        let partial = tokenizer.decode(ids: tokens)
+        if !partial.isEmpty {
+            updates.append(RecognitionLine(id: "eou-\(segment)", text: partial, start: Double(lineStartFrame) / 16000, end: Double(processedFrames) / 16000, complete: final))
+        }
+        return CaptionResult(text: incremental ? "" : updates.map(\.text).joined(separator: "\n"), decodeSeconds: Date().timeIntervalSince(start), lines: updates)
     }
 }

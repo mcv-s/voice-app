@@ -1,24 +1,129 @@
 import Foundation
 import CryptoKit
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
+
+@MainActor
+enum DisplaySleep {
+    enum Reason {
+        case modelDownload, recording, modelSmokeTest
+    }
+
+    private static var reasons: Set<Reason> = []
+    #if os(macOS)
+    private static var activity: NSObjectProtocol?
+    #endif
+
+    static func prevent(_ reason: Reason, while active: Bool) {
+        let wasPreventingSleep = !reasons.isEmpty
+        if active { reasons.insert(reason) }
+        else { reasons.remove(reason) }
+        let preventsSleep = !reasons.isEmpty
+        guard preventsSleep != wasPreventingSleep else { return }
+
+        #if os(iOS)
+        UIApplication.shared.isIdleTimerDisabled = preventsSleep
+        #elseif os(macOS)
+        if preventsSleep {
+            activity = ProcessInfo.processInfo.beginActivity(options: .idleDisplaySleepDisabled, reason: "Downloading a model")
+        } else if let activity {
+            ProcessInfo.processInfo.endActivity(activity)
+            self.activity = nil
+        }
+        #endif
+    }
+}
 
 // Weights are optional, versioned downloads. Inference never makes network requests.
-enum CaptionModel: String, CaseIterable, Identifiable, Codable, Sendable {
-    case zipformer, apple
-    case moonshineSmall, moonshineMedium, moonshineTiny, parakeetEOU
-    case zipformerKroko, fastConformer, fastConformerCTC, nemotron
-    case parakeet110, parakeetUnified, parakeetV2, parakeetV3, parakeetRedux, senseVoice, qwen
-    case notesAI, notesQwenSmall, notesQwenLarge, speakers
-    case whisperTiny, whisperBase, whisperBaseFull, whisperSmall, whisperMedium, whisperLarge, whisperTurbo, distilSmall
+struct CaptionModel: RawRepresentable, CaseIterable, Identifiable, Codable, Hashable, Sendable {
+    let rawValue: String
+
+    private init(id: String) { rawValue = id }
+
+    init?(rawValue: String) {
+        if let model = Self.builtInByID[rawValue] {
+            self = model
+        } else if rawValue.hasPrefix("linked-"), let id = UUID(uuidString: String(rawValue.dropFirst(7))), rawValue == "linked-" + id.uuidString {
+            self.init(id: rawValue)
+        } else {
+            return nil
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let value = try decoder.singleValueContainer()
+        let id = try value.decode(String.self)
+        guard let model = Self(rawValue: id) else {
+            throw DecodingError.dataCorruptedError(in: value, debugDescription: "Unknown model ID: " + id)
+        }
+        self = model
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var value = encoder.singleValueContainer()
+        try value.encode(rawValue)
+    }
+
+    static func linked(_ id: UUID) -> Self { Self(id: "linked-" + id.uuidString) }
+    var isLinked: Bool { rawValue.hasPrefix("linked-") }
+    var isFileOnly: Bool { isLinked || self == .cohereTranscribe2 || self == .cohereTranscribe2Nano }
+
+    static let zipformer = Self(id: "zipformer")
+    static let apple = Self(id: "apple")
+    static let moonshineSmall = Self(id: "moonshineSmall")
+    static let moonshineMedium = Self(id: "moonshineMedium")
+    static let moonshineTiny = Self(id: "moonshineTiny")
+    static let parakeetEOU = Self(id: "parakeetEOU")
+    static let zipformerKroko = Self(id: "zipformerKroko")
+    static let fastConformer = Self(id: "fastConformer")
+    static let fastConformerCTC = Self(id: "fastConformerCTC")
+    static let nemotron = Self(id: "nemotron")
+    static let parakeet110 = Self(id: "parakeet110")
+    static let parakeetUnified = Self(id: "parakeetUnified")
+    static let parakeetV2 = Self(id: "parakeetV2")
+    static let parakeetV3 = Self(id: "parakeetV3")
+    static let parakeetRedux = Self(id: "parakeetRedux")
+    static let senseVoice = Self(id: "senseVoice")
+    static let qwen = Self(id: "qwen")
+    static let notesAI = Self(id: "notesAI")
+    static let notesQwenSmall = Self(id: "notesQwenSmall")
+    static let notesQwenLarge = Self(id: "notesQwenLarge")
+    static let speakers = Self(id: "speakers")
+    static let whisperTiny = Self(id: "whisperTiny")
+    static let whisperBase = Self(id: "whisperBase")
+    static let whisperBaseFull = Self(id: "whisperBaseFull")
+    static let whisperSmall = Self(id: "whisperSmall")
+    static let whisperMedium = Self(id: "whisperMedium")
+    static let whisperLarge = Self(id: "whisperLarge")
+    static let whisperTurbo = Self(id: "whisperTurbo")
+    static let distilSmall = Self(id: "distilSmall")
+    static let cohereTranscribe2 = Self(id: "cohereTranscribe2")
+    static let cohereTranscribe2Nano = Self(id: "cohereTranscribe2Nano")
+
+    private static let builtIn: [Self] = [
+        .zipformer, .apple, .moonshineSmall, .moonshineMedium, .moonshineTiny,
+        .parakeetEOU, .zipformerKroko, .fastConformer, .fastConformerCTC, .nemotron,
+        .parakeet110, .parakeetUnified, .parakeetV2, .parakeetV3, .parakeetRedux,
+        .senseVoice, .qwen, .notesAI, .notesQwenSmall, .notesQwenLarge,
+        .speakers, .whisperTiny, .whisperBase, .whisperBaseFull, .whisperSmall,
+        .whisperMedium, .whisperLarge, .whisperTurbo, .distilSmall, .cohereTranscribe2,
+        .cohereTranscribe2Nano
+    ]
+    private static let builtInByID = Dictionary(uniqueKeysWithValues: builtIn.map { ($0.id, $0) })
+    static var allCases: [Self] { builtIn + ModelCatalog.linkedModels }
+
     var id: String { rawValue }
-    var spec: ModelSpec? { ModelCatalog.specs[rawValue] }
-    var title: String { self == .zipformer ? "Zipformer · original" : self == .apple ? "Apple Speech · offline" : spec?.title ?? rawValue }
+    var spec: ModelSpec? { isLinked ? ModelCatalog.linkedSpec(self) : ModelCatalog.specs[rawValue] }
+    var title: String { self == .zipformer ? "Zipformer · original" : self == .apple ? "Apple Speech" : spec?.title ?? rawValue }
     var details: String { self == .apple ? "On-device only. Requires Apple's installed English language resources." : spec?.detail ?? "" }
     var isLive: Bool { self == .zipformer || self == .apple || spec?.live == true }
     var isSupported: Bool { if self == .parakeetEOU { if #available(iOS 17, *) { return true }; return false }; return true }
     var usesSentenceCase: Bool { self == .zipformer || [.fastConformer, .fastConformerCTC, .nemotron, .parakeetEOU].contains(self) }
     var isNotesAI: Bool { self == .notesAI || self == .notesQwenSmall || self == .notesQwenLarge }
-    var canTranscribeFiles: Bool { !isNotesAI && self != .speakers && isSupported }
+    var isSpeechModel: Bool { !isNotesAI && self != .speakers }
+    var canTranscribeFiles: Bool { isSpeechModel && isSupported && (!isLinked || spec != nil) }
     static let recommendedForLive: [CaptionModel] = [.fastConformer, .moonshineTiny]
     static let recommendedForFiles: [CaptionModel] = [.fastConformer, .whisperSmall, .whisperLarge, .moonshineTiny]
     var transcriptionDescription: String {
@@ -73,6 +178,21 @@ enum ModelCatalog {
     }()
     static var root: URL { AppStoragePaths.directory.appendingPathComponent("Models", isDirectory: true) }
     static func directory(_ model: CaptionModel) -> URL { root.appendingPathComponent(model.rawValue, isDirectory: true) }
+    static var linkedModels: [CaptionModel] {
+        let folders = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
+        return folders.compactMap { folder in
+            guard let model = CaptionModel(rawValue: folder.lastPathComponent), model.isLinked, installed(model) else { return nil }
+            return model
+        }
+    }
+
+    static func linkedSpec(_ model: CaptionModel) -> ModelSpec? {
+        let url = directory(model).appendingPathComponent("model.json")
+        guard let data = try? Data(contentsOf: url),
+              let spec = try? JSONDecoder().decode(ModelSpec.self, from: data), spec.id == model.id else { return nil }
+        return spec
+    }
+
     static func installed(_ model: CaptionModel) -> Bool {
         if model == .apple { return true }
         guard let spec = model.spec,
@@ -103,33 +223,127 @@ enum ModelCatalog {
     }
 }
 
-private final class ModelDownloadTransfer: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+private final class ModelDownloadTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let destination: URL
+    private let asset: ModelAsset
+    private let offset: Int64
     private let update: @Sendable (Int64) -> Void
-    private let completion: CheckedContinuation<URLResponse, Error>
-    // URLSession calls both delegate methods on its serial delegate queue.
-    private var moveError: Error?
+    private let completion: CheckedContinuation<Void, Error>
+    // URLSession delivers delegate callbacks on its serial delegate queue.
+    private var file: FileHandle?
+    private var bytesWritten: Int64 = 0
+    private var transferError: Error?
 
-    init(destination: URL, update: @escaping @Sendable (Int64) -> Void, completion: CheckedContinuation<URLResponse, Error>) {
+    init(destination: URL, asset: ModelAsset, offset: Int64, update: @escaping @Sendable (Int64) -> Void, completion: CheckedContinuation<Void, Error>) {
+        self.destination = destination
+        self.asset = asset
+        self.offset = offset
+        self.update = update
+        self.completion = completion
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        do {
+            guard let response = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+            switch response.statusCode {
+            case 200:
+                // Servers that ignore Range send the whole file. Replace the partial copy.
+                bytesWritten = 0
+            case 206:
+                let expected = "bytes \(offset)-\(asset.size - 1)/\(asset.size)"
+                guard offset > 0, response.value(forHTTPHeaderField: "Content-Range") == expected else {
+                    throw URLError(.badServerResponse)
+                }
+                bytesWritten = offset
+            default:
+                throw CaptionError.message("\(asset.url.host ?? "Model server") returned HTTP \(response.statusCode) for \(asset.path). Tap Download to retry.")
+            }
+            let length = response.expectedContentLength
+            guard length < 0 || length == asset.size - bytesWritten else { throw URLError(.badServerResponse) }
+            let handle = try FileHandle(forWritingTo: destination)
+            file = handle
+            if bytesWritten == 0 { try handle.truncate(atOffset: 0) }
+            try handle.seek(toOffset: UInt64(bytesWritten))
+            completionHandler(.allow)
+        } catch {
+            transferError = error
+            completionHandler(.cancel)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard let file, transferError == nil else { return }
+        do {
+            guard Int64(data.count) <= asset.size - bytesWritten else { throw URLError(.badServerResponse) }
+            try file.write(contentsOf: data)
+            bytesWritten += Int64(data.count)
+            update(bytesWritten)
+        } catch {
+            transferError = error
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        do { try file?.close() }
+        catch { transferError = transferError ?? error }
+        file = nil
+        session.finishTasksAndInvalidate()
+        if let error = transferError ?? error { completion.resume(throwing: error) }
+        else if bytesWritten == asset.size { completion.resume() }
+        else { completion.resume(throwing: URLError(.networkConnectionLost)) }
+    }
+}
+private final class LinkedModelDownloadTransfer: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let destination: URL
+    private let update: @Sendable (Double) -> Void
+    private let completion: CheckedContinuation<Void, Error>
+    // URLSession delivers these callbacks on its serial delegate queue.
+    private var expectedSize: Int64?
+    private var lastProgress = 0.0
+    private var result: Result<Void, Error>?
+
+    init(destination: URL, update: @escaping @Sendable (Double) -> Void, completion: CheckedContinuation<Void, Error>) {
         self.destination = destination
         self.update = update
         self.completion = completion
     }
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
-        update(totalBytesWritten)
-    }
+
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        guard (downloadTask.response as? HTTPURLResponse)?.statusCode == 200 else { return }
-        do { try FileManager.default.moveItem(at: location, to: destination) }
-        catch { moveError = error }
+        result = Result {
+            guard let response = downloadTask.response as? HTTPURLResponse, response.statusCode == 200,
+                  response.url?.scheme?.lowercased() == "https" else {
+                throw CaptionError.message("That link did not return a downloadable GGUF file.")
+            }
+            try FileManager.default.moveItem(at: location, to: destination)
+        }
     }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
+                    totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        let size = expectedSize ?? totalBytesExpectedToWrite
+        guard size > 0 else { return }
+        let fraction = min(0.99, Double(totalBytesWritten) / Double(size))
+        guard fraction - lastProgress >= 0.005 else { return }
+        lastProgress = fraction
+        update(fraction)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        if response.url?.host == "huggingface.co", let size = response.value(forHTTPHeaderField: "X-Linked-Size").flatMap(Int64.init), size > 0 {
+            expectedSize = size
+        }
+        completionHandler(request.url?.scheme?.lowercased() == "https" ? request : nil)
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if let error = error ?? moveError { completion.resume(throwing: error) }
-        else if let response = task.response { completion.resume(returning: response) }
-        else { completion.resume(throwing: URLError(.badServerResponse)) }
         session.finishTasksAndInvalidate()
+        if let error { completion.resume(throwing: error) }
+        else { completion.resume(with: result ?? .failure(URLError(.badServerResponse))) }
     }
 }
+
 @MainActor
 final class ModelLibrary: ObservableObject {
     @Published private(set) var downloading: CaptionModel?
@@ -142,6 +356,93 @@ final class ModelLibrary: ObservableObject {
     @Published private(set) var queued: [CaptionModel] = []
     private var requests: [CaptionModel: [(UUID, @MainActor (Bool) -> Void)]] = [:]
     private var task: Task<Void, Never>?
+    private var linkedImport: Task<CaptionModel, Error>?
+    private var linkedImportID: String?
+    @Published private(set) var importingLinkedModel = false
+    @Published private(set) var linkedModelProgress: Double?
+    @Published private(set) var linkedModelStatus = ""
+
+    func importLinkedModel(name: String, address: String) async throws -> CaptionModel {
+        guard task == nil, linkedImport == nil else {
+            throw CaptionError.message("Wait for the current model download to finish.")
+        }
+        let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { throw CaptionError.message("Enter a model name.") }
+        guard var link = URLComponents(string: address.trimmingCharacters(in: .whitespacesAndNewlines)),
+              link.scheme?.lowercased() == "https", link.host != nil, link.user == nil, link.password == nil else {
+            throw CaptionError.message("Enter a direct HTTPS download link for the GGUF file.")
+        }
+        if link.host?.lowercased() == "huggingface.co",
+           let blob = link.percentEncodedPath.range(of: "/blob/"), link.path.hasSuffix(".gguf") {
+            link.percentEncodedPath.replaceSubrange(blob, with: "/resolve/")
+        }
+        guard let url = link.url else { throw CaptionError.message("The GGUF link is invalid.") }
+        let model = CaptionModel.linked(UUID())
+        let staging = ModelCatalog.root.appendingPathComponent(".download-" + model.id, isDirectory: true)
+        linkedImportID = model.id
+        importingLinkedModel = true
+        linkedModelProgress = nil
+        linkedModelStatus = "Downloading model…"
+        DisplaySleep.prevent(.modelDownload, while: true)
+        defer {
+            linkedImport = nil
+            linkedImportID = nil
+            importingLinkedModel = false
+            linkedModelProgress = nil
+            try? FileManager.default.removeItem(at: staging)
+            startNextDownload()
+        }
+
+        let operation = Task { [self] in
+            try Task.checkCancellation()
+            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+            let path = "model.gguf"
+            let file = staging.appendingPathComponent(path)
+            try await downloadLinkedModel(from: url, to: file) { [weak self] fraction in
+                Task { @MainActor in
+                    guard let self, self.linkedImportID == model.id, self.linkedModelStatus == "Downloading model…" else { return }
+                    self.linkedModelProgress = fraction
+                }
+            }
+            try Task.checkCancellation()
+            linkedModelStatus = "Checking model compatibility…"
+            linkedModelProgress = nil
+            let size = try await Task.detached {
+                _ = try GGUFSpeechRecognizer.backend(for: file)
+                return Int64(try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+            }.value
+            try Task.checkCancellation()
+            let asset = ModelAsset(role: "model", path: path, url: url, size: size, checksum: "", checksumType: "none")
+            let spec = ModelSpec(id: model.id, title: title, family: "crispasr", live: false,
+                                 detail: "Linked GGUF for offline file transcription.", featureDim: 0, arch: nil,
+                                 source: url, license: "", files: [asset], neuralEngineFiles: nil)
+            try JSONEncoder().encode(spec).write(to: staging.appendingPathComponent("model.json"), options: .atomic)
+            try spec.receipt.write(to: staging.appendingPathComponent("installed.txt"), atomically: true, encoding: .utf8)
+            try FileManager.default.moveItem(at: staging, to: ModelCatalog.directory(model))
+            revision += 1
+            return model
+        }
+        linkedImport = operation
+        return try await operation.value
+    }
+
+    private func downloadLinkedModel(from url: URL, to file: URL, update: @escaping @Sendable (Double) -> Void) async throws {
+        defer { transfer = nil }
+        try await withCheckedThrowingContinuation { continuation in
+            let delegate = LinkedModelDownloadTransfer(destination: file, update: update, completion: continuation)
+            let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+            transfer = session
+            session.downloadTask(with: url).resume()
+        }
+    }
+
+    func cancelLinkedModelImport() {
+        guard let linkedImport else { return }
+        linkedModelStatus = "Cancelling download…"
+        linkedImport.cancel()
+        transfer?.invalidateAndCancel()
+    }
+
     private var cancelling = false
     private var transfer: URLSession?
     private var assetToken: UUID?
@@ -181,6 +482,11 @@ final class ModelLibrary: ObservableObject {
 
     private func enqueue(_ model: CaptionModel, id: UUID, completion: @escaping @MainActor (Bool) -> Void) {
         if ModelCatalog.installed(model) { completion(true); return }
+        guard !model.isLinked else {
+            report("Add the GGUF link again in Models to download this model.")
+            completion(false)
+            return
+        }
         guard model.isSupported, model.spec != nil else {
             report("No compatible download is available for this model.")
             completion(false)
@@ -192,7 +498,12 @@ final class ModelLibrary: ObservableObject {
     }
 
     private func startNextDownload() {
-        guard task == nil, let model = queued.first else { return }
+        guard task == nil, linkedImport == nil else { return }
+        guard let model = queued.first else {
+            DisplaySleep.prevent(.modelDownload, while: false)
+            return
+        }
+        DisplaySleep.prevent(.modelDownload, while: true)
         queued.removeFirst()
         downloading = model
         progress = 0
@@ -266,25 +577,18 @@ final class ModelLibrary: ObservableObject {
                 guard let url = components.url else { throw CaptionError.message("Invalid model download URL.") }
                 var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 90)
                 request.setValue("iScribr/0.3", forHTTPHeaderField: "User-Agent")
-                let response: URLResponse = try await withCheckedThrowingContinuation { continuation in
-                    let delegate = ModelDownloadTransfer(destination: temp, update: { [weak self] bytes in
-                        Task { @MainActor in
-                            guard let self, self.assetToken == token else { return }
-                            let fraction = Double(base + min(bytes, asset.size)) / Double(max(1, spec.bytes))
-                            let next = min(0.9999, fraction)
-                            if next - self.progress >= 0.005 || next == 0.9999 && self.progress != next {
-                                self.progress = next
-                            }
+                try await downloadAsset(asset, request: request, to: temp) { [weak self] bytes in
+                    Task { @MainActor in
+                        guard let self, self.assetToken == token else { return }
+                        let fraction = Double(base + min(bytes, asset.size)) / Double(max(1, spec.bytes))
+                        let next = min(0.9999, fraction)
+                        if next - self.progress >= 0.005 || next == 0.9999 && self.progress != next {
+                            self.progress = next
                         }
-                    }, completion: continuation)
-                    let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
-                    transfer = session
-                    session.downloadTask(with: request).resume()
+                    }
                 }
                 assetToken = nil
-                transfer = nil
                 try Task.checkCancellation()
-                guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw CaptionError.message("\(asset.url.host ?? "Model server") returned HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0) for \(asset.path). Tap Download to retry.") }
                 message = "Verifying \(model.title)…"
                 try await Task.detached { try Self.verify(temp, asset: asset) }.value
                 try Task.checkCancellation()
@@ -302,6 +606,44 @@ final class ModelLibrary: ObservableObject {
         } catch is CancellationError { message = "Download cancelled" }
         catch { if Task.isCancelled { message = "Download cancelled" } else { report(error.localizedDescription) } }
     }
+
+    private func downloadAsset(_ asset: ModelAsset, request: URLRequest, to destination: URL, update: @escaping @Sendable (Int64) -> Void) async throws {
+        try Data().write(to: destination)
+        var retryDelay: UInt64 = 1
+        while true {
+            try Task.checkCancellation()
+            let offset = Int64(try destination.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+            if offset == asset.size { return }
+            var attempt = request
+            attempt.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+            if offset > 0 { attempt.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range") }
+            do {
+                defer { transfer = nil }
+                try await withCheckedThrowingContinuation { continuation in
+                    let delegate = ModelDownloadTransfer(destination: destination, asset: asset, offset: offset, update: update, completion: continuation)
+                    let configuration = URLSessionConfiguration.ephemeral
+                    configuration.waitsForConnectivity = true
+                    let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+                    transfer = session
+                    session.dataTask(with: attempt).resume()
+                }
+                return
+            } catch let error as URLError {
+                try Task.checkCancellation()
+                switch error.code {
+                case .notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotConnectToHost,
+                     .cannotFindHost, .dnsLookupFailed, .internationalRoamingOff, .dataNotAllowed:
+                    let newSize = try destination.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+                    if Int64(newSize) > offset { retryDelay = 1 }
+                    try await Task.sleep(nanoseconds: retryDelay * 1_000_000_000)
+                    retryDelay = min(retryDelay * 2, 30)
+                default:
+                    throw error
+                }
+            }
+        }
+    }
+
     func prepareNeuralEngine(for model: CaptionModel) {
         guard model.spec?.neuralEngineFiles != nil, SpeechCompute.hasNeuralEngine, ModelCatalog.installed(model) else { return }
         Task {
@@ -314,10 +656,18 @@ final class ModelLibrary: ObservableObject {
 
     func remove(_ model: CaptionModel) {
         guard model.spec != nil, downloading != model else { return }
-        do { try FileManager.default.removeItem(at: ModelCatalog.directory(model)); message = "Removed \(model.title)"; revision += 1 }
+        let title = model.title
+        do {
+            try FileManager.default.removeItem(at: ModelCatalog.directory(model))
+            if model.isLinked, UserDefaults.standard.string(forKey: "uploadModel") == model.id {
+                UserDefaults.standard.removeObject(forKey: "uploadModel")
+            }
+            message = "Removed \(title)"
+            revision += 1
+        }
         catch { message = error.localizedDescription }
     }
-    func didReset() { message = ""; issue = nil; revision += 1 }
+    func didReset() { cancelLinkedModelImport(); message = ""; issue = nil; revision += 1 }
     var downloadedBytes: Int64 { CaptionModel.allCases.filter { $0.spec != nil && ModelCatalog.installed($0) }.reduce(0) { $0 + ($1.spec?.bytes ?? 0) } }
 
     nonisolated static func verify(_ url: URL, asset: ModelAsset) throws {
@@ -380,7 +730,7 @@ private actor NeuralEngineDownloads {
 }
 
 extension CaptionModel {
-    static var speechModels: [Self] { allCases.filter { !$0.isNotesAI && $0 != .speakers } }
+    static var speechModels: [Self] { allCases.filter(\.isSpeechModel) }
     static var notesModels: [Self] { allCases.filter(\.isNotesAI) }
 
     // Reference checkpoints evaluated on the original eight English Open ASR datasets.
@@ -396,6 +746,8 @@ extension CaptionModel {
         case .parakeetRedux: return URL(string: "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-redux-int8#evaluation")
         case .parakeetEOU: return URL(string: "https://huggingface.co/nvidia/parakeet_realtime_eou_120m-v1#performance")
         case .parakeetUnified: return URL(string: "https://huggingface.co/nvidia/parakeet-unified-en-0.6b#asr-performance-wo-pnc")
+        case .cohereTranscribe2, .cohereTranscribe2Nano:
+            return URL(string: "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano#open-asr-leaderboard")
         case .qwen: return URL(string: "https://huggingface.co/Qwen/Qwen3-ASR-0.6B/commit/bda30b99af3446a954339e28465acf530464e52e")
         case .apple: return URL(string: "https://github.com/verliapp/stt-benchmark#re-scoring-inscribes-published-transcripts")
         case .nemotron: return URL(string: "https://huggingface.co/nvidia/nemotron-speech-streaming-en-0.6b#wer-for-chunk-size-of-016s")
@@ -422,6 +774,8 @@ extension CaptionModel {
         case .parakeetEOU: return 9.30 // NVIDIA reference checkpoint, 160ms streaming.
         case .parakeetUnified: return 5.91125 // NVIDIA offline scores across the eight original datasets.
         case .qwen: return 6.42
+        case .cohereTranscribe2: return 4.97
+        case .cohereTranscribe2Nano: return 5.77
         case .nemotron: return 7.67 // NVIDIA reference checkpoint, 160ms streaming chunks.
         case .parakeetV2: return 6.05
         case .parakeetV3: return 6.34
@@ -437,6 +791,8 @@ extension CaptionModel {
             return "LibriSpeech test-clean"
         case .parakeetRedux:
             return "FLEURS English"
+        case .cohereTranscribe2, .cohereTranscribe2Nano:
+            return "Open ASR English"
         default:
             return nil
         }
@@ -463,7 +819,7 @@ extension CaptionModel {
         publishedWER.map { $0.formatted(.number.precision(.fractionLength(0...2))) + "%" }
     }
 
-    private static let measuredLatencies = speechModels.compactMap(\.firstTokenMilliseconds).sorted()
+    private static let measuredLatencies = builtIn.compactMap(\.firstTokenMilliseconds).sorted()
 
     var speedRank: String? {
         guard let latency = firstTokenMilliseconds,
@@ -502,13 +858,12 @@ extension CaptionModel {
 }
 
 enum ModelLibrarySort: String, CaseIterable, Identifiable {
-    case downloaded, speed, accuracy
+    case speed, accuracy
 
     var id: Self { self }
 
     var title: String {
         switch self {
-        case .downloaded: return "Downloaded"
         case .speed: return "Speed"
         case .accuracy: return "Accuracy"
         }
@@ -524,7 +879,6 @@ enum ModelLibrarySort: String, CaseIterable, Identifiable {
 
     private func score(_ model: CaptionModel) -> Double {
         switch self {
-        case .downloaded: return model.referenceWER ?? .infinity
         case .speed: return model.firstTokenMilliseconds ?? .infinity
         case .accuracy: return model.publishedWER ?? .infinity
         }
@@ -536,8 +890,12 @@ struct ModelGroups {
     let downloaded: [CaptionModel]
     let available: [CaptionModel]
 
-    init(_ models: [CaptionModel], selected: (CaptionModel) -> Bool) {
-        let sorted = ModelLibrarySort.downloaded.ordered(models)
+    init(_ models: [CaptionModel], sort: ModelLibrarySort? = nil, selected: (CaptionModel) -> Bool) {
+        let sorted = sort?.ordered(models) ?? models.sorted { lhs, rhs in
+            let left = lhs.referenceWER ?? .infinity
+            let right = rhs.referenceWER ?? .infinity
+            return left == right ? lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending : left < right
+        }
         var active: [CaptionModel] = []
         var saved: [CaptionModel] = []
         var missing: [CaptionModel] = []

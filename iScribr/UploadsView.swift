@@ -5,7 +5,7 @@ import PhotosUI
 struct UploadsView: View {
     @EnvironmentObject private var store: VoiceStore
     @ObservedObject var queue: UploadQueue
-    @AppStorage("uploadModel") private var modelID = CaptionModel.whisperSmall.rawValue
+    @AppStorage("uploadModel") private var modelID = UploadPreferences.defaultModel.rawValue
     @State private var path: [UUID] = []
     @State private var picker = false
     @State private var photosPicker = false
@@ -23,7 +23,7 @@ struct UploadsView: View {
     @State private var search = ""
     @FocusState private var searchFocused: Bool
     private var visibleJobs: [UploadJob] { queue.jobs.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) || $0.status.label.localizedCaseInsensitiveContains(search) } }
-    private var model: CaptionModel { CaptionModel(rawValue: modelID) ?? .whisperSmall }
+    private var model: CaptionModel { CaptionModel(rawValue: modelID) ?? UploadPreferences.defaultModel }
     private var readyExports: [ExportSource] {
         queue.jobs.filter { selected.contains($0.id) && $0.status != .transcribing }.map { job in
             ExportSource(transcript: job.transcript ?? Transcript(id: job.id, text: "", generatedTitle: job.name, duration: job.duration), audio: queue.source(job), uploadID: job.id, hasTranscript: job.status == .complete)
@@ -45,6 +45,9 @@ struct UploadsView: View {
                                     Button(role: job.status == .transcribing ? .none : .destructive) { requestDelete([job.id]) } label: { Label("Delete", systemImage: "trash") }.tint(.red)
                                 }
                                 .contextMenu {
+                                    if job.status.canPauseOrResume {
+                                        Button { Task { await queue.toggleTranscriptionPause(job.id) } } label: { Label(job.status == .paused ? "Resume transcription" : "Pause transcription", systemImage: job.status == .paused ? "play" : "pause") }
+                                    }
                                     if job.status == .ready || job.status == .failed { Button("Transcribe") { queue.enqueue([job.id]) } }
                                     if job.status == .complete {
                                         Menu("Transcribe again") { ForEach(CaptionModel.recommendedForFiles) { model in Button(model.title) { queue.transcribeAgain([job.id], model: model) } } }
@@ -56,9 +59,6 @@ struct UploadsView: View {
                     }.listStyle(.plain)
                     if selecting { batchActions }
                     else { uploadActions.padding(18).desktopReadingWidth(700) }
-                }
-                if queue.canUndoDelete {
-                    Button { queue.undoDelete() } label: { Label("Undo delete", systemImage: "arrow.uturn.backward") }.font(.subheadline).padding(12)
                 }
                 if queue.importing { HStack { ProgressView(); Text("Importing…") }.padding() }
             }.background(VoiceTheme.background).appPageTitle("Uploads", root: true) {
@@ -77,6 +77,9 @@ struct UploadsView: View {
                         Menu {
                             Button { modelPicker = true } label: { Label("Queue model", systemImage: "cpu") }
                             Button { queue.togglePause() } label: { Label(queue.paused ? "Resume queue" : "Pause after current file", systemImage: queue.paused ? "play" : "pause") }
+                            NavigationLink { RecentlyDeletedFilesPage(uploads: queue) } label: {
+                                Label("Recently Deleted", systemImage: "trash")
+                            }
                             if selecting { Button("Select all") { selected = Set(queue.jobs.map(\.id)) } }
                         } label: { Image(systemName: "ellipsis.circle") }.accessibilityLabel("Upload options")
                     }
@@ -134,10 +137,10 @@ struct UploadsView: View {
                     }
                     Button("Cancel", role: .cancel) { pendingDeletion = [] }
                 } message: {
-                    Text(deletingActive ? "Deleting this upload will stop its current transcription. You can undo the deletion from Uploads." : "You can undo this deletion from Uploads. Copies already saved to Recordings are kept.")
+                    Text(deletingActive ? "This stops transcription and moves the upload to Recently Deleted." : "Uploads move to Recently Deleted. Copies already saved to Recordings are kept.")
                 }
                 .sheet(isPresented: $export) { NavigationStack { ExportSelectionPage(sources: readyExports).toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { export = false } } } } }
-                .sheet(isPresented: $modelPicker) { NavigationStack { UploadModelPicker(library: store.models, selection: Binding(get: { model }, set: { modelID = $0.rawValue })) } }
+                .sheet(isPresented: $modelPicker) { UploadModelsSheet(selection: Binding(get: { model }, set: { modelID = $0.rawValue })) }
                 .onDrop(of: [.fileURL, .url, .audio, .movie], isTargeted: $targeted, perform: receiveDrop)
                 .overlay { if targeted { RoundedRectangle(cornerRadius: 20).stroke(VoiceTheme.accent, style: StrokeStyle(lineWidth: 3, dash: [8])).padding(10).allowsHitTesting(false) } }
         }
@@ -254,6 +257,7 @@ struct UploadDetailView: View {
     let id: UUID
     @StateObject private var playback = MediaPlayback()
     @State private var modelPicker = false
+    @AppStorage("uploadModel") private var preferredModel = UploadPreferences.defaultModel.rawValue
     private var job: UploadJob? { queue.job(id) }
     var body: some View {
         Group {
@@ -277,8 +281,11 @@ struct UploadDetailView: View {
                         }.padding(AppLayout.isDesktop ? 28 : 22).desktopReadingWidth(1180)
                         }.scrollDismissesKeyboard(.interactively)
                     }
-                } else if job.status == .transcribing || job.status == .queued {
+                } else if job.status.canPauseOrResume {
                     UploadProcessingPage(library: store.models, job: job, paused: queue.paused, backgroundStatus: queue.backgroundStatus)
+                        .safeAreaInset(edge: .bottom) {
+                            Button(job.status == .paused ? "Resume transcription" : "Pause transcription") { Task { await queue.toggleTranscriptionPause(id) } }.buttonStyle(.bordered).padding()
+                        }
                 } else {
                 UploadStartPage(library: store.models, job: job, playback: playback,
                                 playbackDisabled: store.recording || store.busy,
@@ -297,10 +304,13 @@ struct UploadDetailView: View {
                         if job.status == .ready || job.status == .failed || job.status == .complete { playback.load(queue.source(job)) }
                         else { playback.stop() }
                     }
+                    .task(id: preferredModel + job.status.rawValue) {
+                        if job.status == .ready, job.model != UploadPreferences.model { queue.selectModel(UploadPreferences.model, for: id) }
+                    }
                     .onDisappear { playback.stop() }
                     .onChange(of: store.recording) { if $0 { playback.stop() } }
                     .sheet(isPresented: $modelPicker) {
-                        NavigationStack { UploadModelPicker(library: store.models, selection: Binding(get: { job.model }, set: { queue.selectModel($0, for: id) })) }
+                        UploadModelsSheet(selection: Binding(get: { queue.job(id)?.model ?? job.model }, set: { queue.selectModel($0, for: id) }))
                     }
             } else { Text("Upload unavailable").foregroundColor(.secondary) }
         }.background(VoiceTheme.background)
@@ -379,6 +389,20 @@ private struct UploadProcessingPage: View {
             }.padding(22).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         } else {
             TranscriptionProgressView(job: job, paused: paused, backgroundStatus: backgroundStatus)
+        }
+    }
+}
+
+private struct UploadModelsSheet: View {
+    @EnvironmentObject private var store: VoiceStore
+    @Environment(\.dismiss) private var dismiss
+    @Binding var selection: CaptionModel
+
+    var body: some View {
+        NavigationStack {
+            ModelLibraryView(library: store.models, notesAI: store.notesAISettings,
+                             uploadSelection: $selection, showsTitlesAndSummariesLink: false)
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } } }
         }
     }
 }

@@ -19,13 +19,13 @@ struct TranscriptionProgressView: View {
                                 Color.clear.preference(key: TranscriptionScrollPosition.self, value: TranscriptionScrollMetrics(top: marker.frame(in: .named("transcription-page")).minY))
                             })
                         HStack {
-                            Text(job.status == .queued ? (paused ? "Queue paused" : "Waiting in queue") : "Transcribing…").font(.title2.bold())
-                            Spacer(); ProgressView()
+                            Text(job.status == .paused ? "Transcription paused" : job.status == .queued ? (paused ? "Queue paused" : "Waiting in queue") : "Transcribing…").font(.title2.bold())
+                            Spacer(); if job.status != .paused { ProgressView() }
                         }
                         PercentageBar(value: job.progress)
                         Text(job.model.title).font(.caption).foregroundColor(.secondary)
                         if !backgroundStatus.isEmpty { Text(backgroundStatus).font(.caption).foregroundColor(.secondary) }
-                        Text(AppLayout.isDesktop ? "You can leave this page. Transcription continues in the queue." : "Transcription continues in the background on supported iOS versions. Completed sections are saved, so an interrupted job resumes near where it stopped.")
+                        Text(job.status == .paused ? "Resume from the last saved section." : AppLayout.isDesktop ? "You can leave this page. Transcription continues in the queue." : "Transcription continues in the background on supported iOS versions. Completed sections are saved, so an interrupted job resumes near where it stopped.")
                             .font(.callout).foregroundColor(.secondary)
                         if let text = job.message, !text.isEmpty {
                             Text(text).font(.title2).lineSpacing(8).textSelection(.enabled)

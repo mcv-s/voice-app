@@ -8,6 +8,7 @@ struct MacUploadDetail: View {
     @ObservedObject private var library: ModelLibrary
     @StateObject private var playback = MediaPlayback()
     @State private var models = false
+    @AppStorage("uploadModel") private var preferredModel = UploadPreferences.defaultModel.rawValue
     @State private var copied = false
     init(store: MacStore, id: UUID) {
         self.store = store
@@ -18,7 +19,7 @@ struct MacUploadDetail: View {
     var body: some View {
         if let item = store.item(id) {
             Group {
-                if item.job.status == .transcribing || item.job.status == .queued {
+                if item.job.status.canPauseOrResume {
                     if item.job.status == .transcribing, library.isPending(item.job.model) {
                         VStack(alignment: .leading, spacing: 16) {
                             Text(item.job.model.title).font(.title2.bold())
@@ -68,8 +69,16 @@ struct MacUploadDetail: View {
                 VStack(spacing: 0) {
                     HStack { Text("Transcription Model").font(.headline); Spacer(); Button("Done") { models = false }.keyboardShortcut(.defaultAction) }.padding(16)
                     Divider()
-                    MacModelsView(store: store, purpose: .transcription, selection: Binding(get: { store.item(id)?.job.model ?? .whisperSmall }, set: { store.setModel($0, for: id) }))
+                    MacModelsView(store: store, purpose: .transcription, selection: Binding(get: { store.item(id)?.job.model ?? UploadPreferences.defaultModel }, set: { store.setModel($0, for: id) }))
                 }.frame(width: 630, height: 600)
+            }
+            .safeAreaInset(edge: .bottom) {
+                if item.job.status.canPauseOrResume {
+                    Button(item.job.status == .paused ? "Resume transcription" : "Pause transcription") { Task { await store.toggleTranscriptionPause(id) } }.padding()
+                }
+            }
+            .task(id: preferredModel + item.job.status.rawValue) {
+                if item.watch == nil, item.job.status == .ready, item.job.model != UploadPreferences.model { store.setModel(UploadPreferences.model, for: id) }
             }
             .task(id: item.job.status) {
                 if item.job.status != .queued && item.job.status != .transcribing { playback.load(store.source(item)) } else { playback.stop() }
