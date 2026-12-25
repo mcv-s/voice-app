@@ -177,7 +177,7 @@ actor OfflineRecognizer {
             config.model_config.transducer.decoder = try path("decoder")
             config.model_config.transducer.joiner = try path("joiner")
             config.model_config.tokens = try path("tokens")
-            config.model_config.model_type = string(spec.family == "zipformerOffline" ? "zipformer" : "nemo_transducer")
+            config.model_config.model_type = string(spec.family == "zipformerOffline" ? "transducer" : "nemo_transducer")
         case "offlineCTC":
             config.model_config.nemo_ctc.model = try path("model")
             config.model_config.tokens = try path("tokens")

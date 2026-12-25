@@ -1,6 +1,8 @@
 """Measure optional CPU model exports with the same public speech fixture as Mac QA.
 
-Pass a directory containing the three files specified below, then clip-1.wav.
+Pass the weights directory, clip-1.wav, then one or more of xasr-catalog,
+xasr (release tarball) and granite. For xasr-catalog use build/model-cache/xasr
+after running scripts/cache-models.py xasr.
 Use Python 3.13 with sherpa-onnx 2.0.4, tokenizers, numpy and onnxruntime.
 """
 import hashlib, json, pathlib, re, statistics, sys, tarfile, time, wave
@@ -34,7 +36,12 @@ def measure(name, decode):
     print(json.dumps(dict(model=name, audio=len(audio)/16000, first=samples[0],
                           median=statistics.median(samples[1:]), wer=row[-1]/len(truth))), flush=True)
 
-if 'xasr' in sys.argv:
+if 'xasr-catalog' in sys.argv:
+    import sherpa_onnx as sherpa
+    catalog = pathlib.Path(__file__).resolve().parent.parent / 'iScribr/ModelCatalog.json'
+    assets = next(item['files'] for item in json.loads(catalog.read_text()) if item['id'] == 'xasr')
+    files = {asset['role']: str(verified(asset['path'], asset['checksum'])) for asset in assets}
+elif 'xasr' in sys.argv:
     import sherpa_onnx as sherpa
     archive = verified('xasr.tar.bz2', '5d02c36d7b44e886b7c8f0d8e051f8713acab96c264bb6ef9e718be39a6a2224')
     files = {}
@@ -45,13 +52,16 @@ if 'xasr' in sys.argv:
             if part.isfile() and role in ('encoder','decoder','joiner','tokens'):
                 tar.extract(part, root, filter='data')
                 files[role] = str(root/path)
-    recognizer = sherpa.OfflineRecognizer.from_transducer(**files, num_threads=2, provider='cpu')
+
+if 'xasr' in sys.argv or 'xasr-catalog' in sys.argv:
+    recognizer = sherpa.OfflineRecognizer.from_transducer(**files, num_threads=2, provider='cpu',
+                                                         model_type='transducer', feature_dim=80)
     def recognize():
         stream = recognizer.create_stream()
         stream.accept_waveform(16000, audio)
         recognizer.decode_stream(stream)
         return stream.result.text
-    measure('X-ASR zh-en punct int8', recognize)
+    measure('X-ASR catalog' if 'xasr-catalog' in sys.argv else 'X-ASR release', recognize)
 
 if 'granite' in sys.argv:
     import onnxruntime as ort
