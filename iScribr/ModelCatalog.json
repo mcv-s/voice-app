@@ -1267,5 +1267,333 @@
         "checksumType": "sha256"
       }
     ]
+  },
+  {
+    "id": "parakeetV3CoreML",
+    "title": "Parakeet TDT v3",
+    "family": "tdtCoreML",
+    "live": false,
+    "detail": "Multilingual speech recognition for Apple silicon.",
+    "featureDim": 128,
+    "source": "https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml",
+    "license": "cc-by-4.0",
+    "files": [
+      {
+        "role": "Decoder.mlmodelc/analytics/coremldata.bin",
+        "path": "Decoder.mlmodelc/analytics/coremldata.bin",
+        "url": "https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/7dd20fe6b1797d35f5e3307e8b1732d9a178edfe/Decoder.mlmodelc/analytics/coremldata.bin",
+        "size": 243,
+        "checksum": "4238c4e81ecd0dc94bd7dfbb60f7e2cc824107c1ffe0387b8607b72833dba350",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "Decoder.mlmodelc/coremldata.bin",
+        "path": "Decoder.mlmodelc/coremldata.bin",
+        "url": "https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/7dd20fe6b1797d35f5e3307e8b1732d9a178edfe/Decoder.mlmodelc/coremldata.bin",
+        "size": 554,
+        "checksum": "18647af085d87bd8f3121c8a9b4d4564c1ede038dab63d295b4e745cf2d7fb99",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "Decoder.mlmodelc/metadata.json",
+        "path": "Decoder.mlmodelc/metadata.json",
+        "url": "https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/7dd20fe6b1797d35f5e3307e8b1732d9a178edfe/Decoder.mlmodelc/metadata.json",
+        "size": 3427,
+        "checksum": "a39e93cd8371b8ded92635c7804fcd0590f0d1dd9415c6d19a0484be073077d9",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "Decoder.mlmodelc/model.mil",
+        "path": "Decoder.mlmodelc/model.mil",
+        "url": "https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/7dd20fe6b1797d35f5e3307e8b1732d9a178edfe/Decoder.mlmodelc/model.mil",
+        "size": 13110,
+        "checksum": "ef2a0a281695398a62fde86ac269c68f73d5b578d7ed3b31f2ba91a2d1ea1f35",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "Decoder.mlmodelc/weights/weight.bin",
+        "path": "Decoder.mlmodelc/weights/weight.bin",
+        "url": "https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/7dd20fe6b1797d35f5e3307e8b1732d9a178edfe/Decoder.mlmodelc/weights/weight.bin",
+        "size": 23604992,
+        "checksum": "48adf0f0d47c406c8253d4f7fef967436a39da14f5a65e66d5a4b407be355d41",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "JointDecisionv3.mlmodelc/analytics/coremldata.bin",
+        "path": "JointDecisionv3.mlmodelc/analytics/coremldata.bin",
+        "url": "https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/7dd20fe6b1797d35f5e3307e8b1732d9a178edfe/JointDecisionv3.mlmodelc/analytics/coremldata.bin",
+        "size": 243,
+        "checksum": "26def4bf73dd56d29dee21c8ef97cb8969e62f6120ed1adc91e46828e2737b6c",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "JointDecisionv3.mlmodelc/coremldata.bin",
+        "path": "JointDecisionv3.mlmodelc/coremldata.bin",
+        "url": "https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/7dd20fe6b1797d35f5e3307e8b1732d9a178edfe/JointDecisionv3.mlmodelc/coremldata.bin",
+        "size": 521,
+        "checksum": "f5fc08b741400f0088492c9e839418b1e18522f19cba28d361dd030c5f398342",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "JointDecisionv3.mlmodelc/metadata.json",
+        "path": "JointDecisionv3.mlmodelc/metadata.json",
+        "url": "https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/7dd20fe6b1797d35f5e3307e8b1732d9a178edfe/JointDecisionv3.mlmodelc/metadata.json",
+        "size": 3453,
+        "checksum": "d9307211b9a37e0f0ac260c7660b1571a3de25841035cfdf9b58fd40425f890f",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "JointDecisionv3.mlmodelc/model.mil",
+        "path": "JointDecisionv3.mlmodelc/model.mil",
+        "url": "https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/7dd20fe6b1797d35f5e3307e8b1732d9a178edfe/JointDecisionv3.mlmodelc/model.mil",
+        "size": 11775,
+        "checksum": "be60732943389a047175111a83f8839f3eb39d4803adafa828a0871b2f39818d",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "JointDecisionv3.mlmodelc/weights/weight.bin",
+        "path": "JointDecisionv3.mlmodelc/weights/weight.bin",
+        "url": "https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/7dd20fe6b1797d35f5e3307e8b1732d9a178edfe/JointDecisionv3.mlmodelc/weights/weight.bin",
+        "size": 12642764,
+        "checksum": "4e0e63d840032f7f07ddb1d64446051166281e5491bf22da8a945c41f6eedb3e",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "MelEncoder.mlmodelc/analytics/coremldata.bin",
+        "path": "MelEncoder.mlmodelc/analytics/coremldata.bin",
+        "url": "https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/7dd20fe6b1797d35f5e3307e8b1732d9a178edfe/MelEncoder.mlmodelc/analytics/coremldata.bin",
+        "size": 243,
+        "checksum": "811601924d9f2206d3c712cd37668ee728c865c9aadbbbc63742e424e02664a7",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "MelEncoder.mlmodelc/coremldata.bin",
+        "path": "MelEncoder.mlmodelc/coremldata.bin",
+        "url": "https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/7dd20fe6b1797d35f5e3307e8b1732d9a178edfe/MelEncoder.mlmodelc/coremldata.bin",
+        "size": 493,
+        "checksum": "10da3c056f8381d7447527718dc36e137439fffa4ce154f12b3656e8856bf96a",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "MelEncoder.mlmodelc/metadata.json",
+        "path": "MelEncoder.mlmodelc/metadata.json",
+        "url": "https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/7dd20fe6b1797d35f5e3307e8b1732d9a178edfe/MelEncoder.mlmodelc/metadata.json",
+        "size": 3178,
+        "checksum": "6f00d6b2044cb15d1b87cd7d9c4ae2028a15951cbf2696da79e3c088573f9ee3",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "MelEncoder.mlmodelc/model.mil",
+        "path": "MelEncoder.mlmodelc/model.mil",
+        "url": "https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/7dd20fe6b1797d35f5e3307e8b1732d9a178edfe/MelEncoder.mlmodelc/model.mil",
+        "size": 1044136,
+        "checksum": "d7960d471136e010d65f6233ab14867b97c0bbc1153e6ee10e8e1e9325a95e52",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "MelEncoder.mlmodelc/weights/weight.bin",
+        "path": "MelEncoder.mlmodelc/weights/weight.bin",
+        "url": "https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/7dd20fe6b1797d35f5e3307e8b1732d9a178edfe/MelEncoder.mlmodelc/weights/weight.bin",
+        "size": 595166912,
+        "checksum": "351c7a3bee2bf563472a5b09a2dde37b940d59aa23ef39a201c9885c7f010c61",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "parakeet_v3_vocab.json",
+        "path": "parakeet_v3_vocab.json",
+        "url": "https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/7dd20fe6b1797d35f5e3307e8b1732d9a178edfe/parakeet_v3_vocab.json",
+        "size": 151122,
+        "checksum": "7ec60e05f1b24480736ec0eed40900f4626bce1fa9a60fd700ec7e2a59198735",
+        "checksumType": "sha256"
+      }
+    ]
+  },
+  {
+    "id": "nemotronUnified",
+    "title": "Nemotron Unified 0.6B",
+    "family": "unifiedCoreML",
+    "live": true,
+    "detail": "Multilingual transcription with automatic language detection.",
+    "featureDim": 128,
+    "source": "https://huggingface.co/FluidInference/nemotron-labs-unified-asr-0.6b-coreml",
+    "license": "openmdw-1.1",
+    "files": [
+      {
+        "role": "metadata.json",
+        "path": "metadata.json",
+        "url": "https://huggingface.co/FluidInference/nemotron-labs-unified-asr-0.6b-coreml/resolve/bd13ddde81d3134719c520845346b3252daf3175/coreml/metadata.json",
+        "size": 4139,
+        "checksum": "e9cf68aa3283f3f5e9a94d4e587ee85eef1c921d8fba5d0587fbdf5e2f5ea08e",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "nemotron_unified_decoder.mlmodelc/analytics/coremldata.bin",
+        "path": "nemotron_unified_decoder.mlmodelc/analytics/coremldata.bin",
+        "url": "https://huggingface.co/FluidInference/nemotron-labs-unified-asr-0.6b-coreml/resolve/bd13ddde81d3134719c520845346b3252daf3175/coreml/nemotron_unified_decoder.mlmodelc/analytics/coremldata.bin",
+        "size": 243,
+        "checksum": "93b62b4a28bf99a52f496dff2b25022d907ded1918936490ed83f0493edbd01b",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "nemotron_unified_decoder.mlmodelc/coremldata.bin",
+        "path": "nemotron_unified_decoder.mlmodelc/coremldata.bin",
+        "url": "https://huggingface.co/FluidInference/nemotron-labs-unified-asr-0.6b-coreml/resolve/bd13ddde81d3134719c520845346b3252daf3175/coreml/nemotron_unified_decoder.mlmodelc/coremldata.bin",
+        "size": 564,
+        "checksum": "9f5ae02afe1022a82c0cddbf3a48ceca947e9e34c33b28b3ce216dbe0b8297ad",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "nemotron_unified_decoder.mlmodelc/metadata.json",
+        "path": "nemotron_unified_decoder.mlmodelc/metadata.json",
+        "url": "https://huggingface.co/FluidInference/nemotron-labs-unified-asr-0.6b-coreml/resolve/bd13ddde81d3134719c520845346b3252daf3175/coreml/nemotron_unified_decoder.mlmodelc/metadata.json",
+        "size": 3445,
+        "checksum": "70664a31626b36eda11becaa4b3b378efb7d368405b3eedb075cc4b5fa46f11e",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "nemotron_unified_decoder.mlmodelc/model.mil",
+        "path": "nemotron_unified_decoder.mlmodelc/model.mil",
+        "url": "https://huggingface.co/FluidInference/nemotron-labs-unified-asr-0.6b-coreml/resolve/bd13ddde81d3134719c520845346b3252daf3175/coreml/nemotron_unified_decoder.mlmodelc/model.mil",
+        "size": 13106,
+        "checksum": "9c89bbd4cc33f55e3a04526e8f17e1dd6952fe2720c65bd61692dd4dec8a0349",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "nemotron_unified_decoder.mlmodelc/weights/weight.bin",
+        "path": "nemotron_unified_decoder.mlmodelc/weights/weight.bin",
+        "url": "https://huggingface.co/FluidInference/nemotron-labs-unified-asr-0.6b-coreml/resolve/bd13ddde81d3134719c520845346b3252daf3175/coreml/nemotron_unified_decoder.mlmodelc/weights/weight.bin",
+        "size": 18360832,
+        "checksum": "ba1e400896aa4ba2e6fa989322401c38948a0c82cbc94d54bc7d2324d4a1acab",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "nemotron_unified_encoder_int8.mlmodelc/analytics/coremldata.bin",
+        "path": "nemotron_unified_encoder_int8.mlmodelc/analytics/coremldata.bin",
+        "url": "https://huggingface.co/FluidInference/nemotron-labs-unified-asr-0.6b-coreml/resolve/bd13ddde81d3134719c520845346b3252daf3175/coreml/nemotron_unified_encoder_int8.mlmodelc/analytics/coremldata.bin",
+        "size": 243,
+        "checksum": "e75b4052ae9ce0583e50ac3a950325786027efba123fc8ef4c63e9ded7998fbf",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "nemotron_unified_encoder_int8.mlmodelc/coremldata.bin",
+        "path": "nemotron_unified_encoder_int8.mlmodelc/coremldata.bin",
+        "url": "https://huggingface.co/FluidInference/nemotron-labs-unified-asr-0.6b-coreml/resolve/bd13ddde81d3134719c520845346b3252daf3175/coreml/nemotron_unified_encoder_int8.mlmodelc/coremldata.bin",
+        "size": 538,
+        "checksum": "f8cf423d71c81409ac8596932ce1c70a29908481c30baf50637ecd829e0ccb0c",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "nemotron_unified_encoder_int8.mlmodelc/metadata.json",
+        "path": "nemotron_unified_encoder_int8.mlmodelc/metadata.json",
+        "url": "https://huggingface.co/FluidInference/nemotron-labs-unified-asr-0.6b-coreml/resolve/bd13ddde81d3134719c520845346b3252daf3175/coreml/nemotron_unified_encoder_int8.mlmodelc/metadata.json",
+        "size": 3359,
+        "checksum": "853a0814adf4c2e96d2a8e00685b8ef7859ae98f596cc95bf88ce358fed2500f",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "nemotron_unified_encoder_int8.mlmodelc/model.mil",
+        "path": "nemotron_unified_encoder_int8.mlmodelc/model.mil",
+        "url": "https://huggingface.co/FluidInference/nemotron-labs-unified-asr-0.6b-coreml/resolve/bd13ddde81d3134719c520845346b3252daf3175/coreml/nemotron_unified_encoder_int8.mlmodelc/model.mil",
+        "size": 1089283,
+        "checksum": "9f54db0ae47592569f61b4792e431ef1743d10e0a19788e4a88d59e4804172e0",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "nemotron_unified_encoder_int8.mlmodelc/weights/weight.bin",
+        "path": "nemotron_unified_encoder_int8.mlmodelc/weights/weight.bin",
+        "url": "https://huggingface.co/FluidInference/nemotron-labs-unified-asr-0.6b-coreml/resolve/bd13ddde81d3134719c520845346b3252daf3175/coreml/nemotron_unified_encoder_int8.mlmodelc/weights/weight.bin",
+        "size": 599537984,
+        "checksum": "1b26ffb24eec5f5c72e29bb1eb2474151a3f47d33e4a4784937f1288bca29525",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "nemotron_unified_encoder_streaming_70_2_5_int8.mlmodelc/analytics/coremldata.bin",
+        "path": "nemotron_unified_encoder_streaming_70_2_5_int8.mlmodelc/analytics/coremldata.bin",
+        "url": "https://huggingface.co/FluidInference/nemotron-labs-unified-asr-0.6b-coreml/resolve/bd13ddde81d3134719c520845346b3252daf3175/coreml/nemotron_unified_encoder_streaming_70_2_5_int8.mlmodelc/analytics/coremldata.bin",
+        "size": 243,
+        "checksum": "ecc06eb0199c59802b50d02868a41392a629f5f6b4004a238ce4d4fd9e81f29f",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "nemotron_unified_encoder_streaming_70_2_5_int8.mlmodelc/coremldata.bin",
+        "path": "nemotron_unified_encoder_streaming_70_2_5_int8.mlmodelc/coremldata.bin",
+        "url": "https://huggingface.co/FluidInference/nemotron-labs-unified-asr-0.6b-coreml/resolve/bd13ddde81d3134719c520845346b3252daf3175/coreml/nemotron_unified_encoder_streaming_70_2_5_int8.mlmodelc/coremldata.bin",
+        "size": 559,
+        "checksum": "5767297bf220f4c57039421631b6dffb9749fbebcfc4990de04a5a6233a730e3",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "nemotron_unified_encoder_streaming_70_2_5_int8.mlmodelc/metadata.json",
+        "path": "nemotron_unified_encoder_streaming_70_2_5_int8.mlmodelc/metadata.json",
+        "url": "https://huggingface.co/FluidInference/nemotron-labs-unified-asr-0.6b-coreml/resolve/bd13ddde81d3134719c520845346b3252daf3175/coreml/nemotron_unified_encoder_streaming_70_2_5_int8.mlmodelc/metadata.json",
+        "size": 3394,
+        "checksum": "09a2349f81e8c22829a034df25350c4d969771ed4faf2198836e5d72affc3e96",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "nemotron_unified_encoder_streaming_70_2_5_int8.mlmodelc/model.mil",
+        "path": "nemotron_unified_encoder_streaming_70_2_5_int8.mlmodelc/model.mil",
+        "url": "https://huggingface.co/FluidInference/nemotron-labs-unified-asr-0.6b-coreml/resolve/bd13ddde81d3134719c520845346b3252daf3175/coreml/nemotron_unified_encoder_streaming_70_2_5_int8.mlmodelc/model.mil",
+        "size": 906091,
+        "checksum": "cb2893ce47c09f7742d28dbe4d5199d97a572c8698b5d5d0864e9047e002b38a",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "nemotron_unified_encoder_streaming_70_2_5_int8.mlmodelc/weights/weight.bin",
+        "path": "nemotron_unified_encoder_streaming_70_2_5_int8.mlmodelc/weights/weight.bin",
+        "url": "https://huggingface.co/FluidInference/nemotron-labs-unified-asr-0.6b-coreml/resolve/bd13ddde81d3134719c520845346b3252daf3175/coreml/nemotron_unified_encoder_streaming_70_2_5_int8.mlmodelc/weights/weight.bin",
+        "size": 594120320,
+        "checksum": "6956eda121ca947bbe094df7eb8ca79fcc14a673aa3412b3ac437377291a9ae9",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "nemotron_unified_joint_decision_single_step.mlmodelc/analytics/coremldata.bin",
+        "path": "nemotron_unified_joint_decision_single_step.mlmodelc/analytics/coremldata.bin",
+        "url": "https://huggingface.co/FluidInference/nemotron-labs-unified-asr-0.6b-coreml/resolve/bd13ddde81d3134719c520845346b3252daf3175/coreml/nemotron_unified_joint_decision_single_step.mlmodelc/analytics/coremldata.bin",
+        "size": 243,
+        "checksum": "07dc3bb72c56aa7aa0e43173a4f89bf8474f28b110395a4123b266ace6526794",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "nemotron_unified_joint_decision_single_step.mlmodelc/coremldata.bin",
+        "path": "nemotron_unified_joint_decision_single_step.mlmodelc/coremldata.bin",
+        "url": "https://huggingface.co/FluidInference/nemotron-labs-unified-asr-0.6b-coreml/resolve/bd13ddde81d3134719c520845346b3252daf3175/coreml/nemotron_unified_joint_decision_single_step.mlmodelc/coremldata.bin",
+        "size": 560,
+        "checksum": "8148c3f4980957565f5bbe05cff27f20c38f9e79b23c3bac19c0c218901c92ec",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "nemotron_unified_joint_decision_single_step.mlmodelc/metadata.json",
+        "path": "nemotron_unified_joint_decision_single_step.mlmodelc/metadata.json",
+        "url": "https://huggingface.co/FluidInference/nemotron-labs-unified-asr-0.6b-coreml/resolve/bd13ddde81d3134719c520845346b3252daf3175/coreml/nemotron_unified_joint_decision_single_step.mlmodelc/metadata.json",
+        "size": 3262,
+        "checksum": "7cfe900ed38b8e564809b0972801741af1e93a267d491cf8a6b0e246b28c38c2",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "nemotron_unified_joint_decision_single_step.mlmodelc/model.mil",
+        "path": "nemotron_unified_joint_decision_single_step.mlmodelc/model.mil",
+        "url": "https://huggingface.co/FluidInference/nemotron-labs-unified-asr-0.6b-coreml/resolve/bd13ddde81d3134719c520845346b3252daf3175/coreml/nemotron_unified_joint_decision_single_step.mlmodelc/model.mil",
+        "size": 9613,
+        "checksum": "6885efe2bffe960ac1220d89d6dca61e4eb5c09e454fcc8250d8cace3ab13fa5",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "nemotron_unified_joint_decision_single_step.mlmodelc/weights/weight.bin",
+        "path": "nemotron_unified_joint_decision_single_step.mlmodelc/weights/weight.bin",
+        "url": "https://huggingface.co/FluidInference/nemotron-labs-unified-asr-0.6b-coreml/resolve/bd13ddde81d3134719c520845346b3252daf3175/coreml/nemotron_unified_joint_decision_single_step.mlmodelc/weights/weight.bin",
+        "size": 7384000,
+        "checksum": "2b69d8d77dbd0b57f949a2ca705ff49c179a65c241241a98bb16fa5a4e6e6acc",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "vocab.json",
+        "path": "vocab.json",
+        "url": "https://huggingface.co/FluidInference/nemotron-labs-unified-asr-0.6b-coreml/resolve/bd13ddde81d3134719c520845346b3252daf3175/coreml/vocab.json",
+        "size": 67489,
+        "checksum": "09ae4e49089dd601216ec052dd8bbd474a3709db6e332478ce6a54e47da2ad22",
+        "checksumType": "sha256"
+      }
+    ]
   }
 ]

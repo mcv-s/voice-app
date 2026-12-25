@@ -79,7 +79,7 @@ actor FileTranscriber {
         let seconds = mediaDuration.flatMap { $0.isFinite && $0 > 0 && $0 < 1e10 ? $0 : nil } ?? 0
         let segmented = !ProcessInfo.processInfo.arguments.contains("--single-file-checkpoints")
         let missing = directAudio == nil && !FileManager.default.fileExists(atPath: normalized.path)
-        let canStream = missing && segmented && checkpointURL != nil && previous == nil &&
+        let canStream = !RuntimeSelection.serialAudio && missing && segmented && checkpointURL != nil && previous == nil &&
             seconds > 0 && !ProcessInfo.processInfo.arguments.contains("--serial-audio")
         let pipe = canStream ? SpeechPipe() : nil
         let decode: @Sendable () async throws -> Void = {
@@ -239,7 +239,7 @@ actor FileTranscriber {
             result.duration = max(duration, result.duration)
             return result
         }
-        if model.isLive {
+        if model.isLive && model.spec?.family != "unifiedCoreML" {
             return try await transcribeStreaming(audio, duration: duration, model: model, progress: progress, writer: writer, update: update)
         }
         return try await transcribeOffline(audio, duration: duration, model: model, progress: progress, writer: writer, update: update)
@@ -321,7 +321,9 @@ actor FileTranscriber {
                 let block = try await audio.read(from: start, count: WorkloadBudget.window(10))
                 progress.updateLength(audio.length, provisional: audio.provisional)
                 let end = start + Int64(block.count)
-                let range = SpeechActivity.range(block)
+                // The transducer uses surrounding silence for endpointing.
+                // Preserve the entire 10-second context around non-silent audio.
+                let range = !RuntimeSelection.serialAudio && SpeechActivity.range(block).isEmpty ? 0..<0 : block.indices
                 if range.isEmpty {
                     try progress.commit([], through: end, writer: writer)
                     await update(min(0.98, progress.state.fraction), .commit([]))

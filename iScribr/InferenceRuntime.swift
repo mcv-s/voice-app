@@ -61,6 +61,7 @@ enum HardwareMonitor {
 struct RetryOnCPU: Error {}
 
 enum RuntimeSelection {
+    @TaskLocal static var serialAudio = false
     @TaskLocal static var plan: ExecutionPlan?
     @TaskLocal static var permit: AcceleratorPermit?
     @TaskLocal static var calibration: ExecutionPlan?
@@ -82,7 +83,7 @@ enum RuntimeSelection {
         switch model.spec?.family {
         case "moonshine", nil: return .managed
         case "whisper": return .whisper
-        case "parakeetEOU": return .coreML
+        case "parakeetEOU", "tdtCoreML", "unifiedCoreML": return .coreML
         case "crispasr": return .crisp
         case "llm": return .llama
         default: return .sherpa

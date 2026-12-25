@@ -29,13 +29,18 @@ public final class RnntDecoder {
     private var lastToken: Int32
 
     // Constants
-    private let blankId: Int32 = 1026
-    private let eouId: Int32 = 1024  // Verified EOU ID
-    private let maxSymbolsPerStep = 2
+    private let blankId: Int32
+    private let eouId: Int32
+    private let maxSymbolsPerStep: Int
     private let hiddenSize = 640
-    private let layers = 1
+    private let layers: Int
 
-    public init(decoderModel: MLModel, jointModel: MLModel, fusedModel: MLModel? = nil) {
+    public init(decoderModel: MLModel, jointModel: MLModel, fusedModel: MLModel? = nil,
+                blank: Int32 = 1026, eou: Int32 = 1024, layers: Int = 1, symbolLimit: Int = 2) {
+        blankId = blank
+        eouId = eou
+        self.layers = layers
+        maxSymbolsPerStep = symbolLimit
         self.decoderModel = decoderModel
         self.jointModel = jointModel
         self.fusedModel = fusedModel
@@ -88,7 +93,10 @@ public final class RnntDecoder {
         // Skip overlapping frames from previous chunk
         let startT = min(skipFrames, maxT)
 
-        outerLoop: for t in startT..<maxT {
+        var t = startT
+        outerLoop: while t < maxT {
+            try Task.checkCancellation()
+            var advance = 1
 
             // Extract encoder step
             let encoderStep = try extractEncoderStep(from: encoderOutput, timeIndex: t, hiddenDim: hiddenDim)
@@ -104,6 +112,7 @@ public final class RnntDecoder {
                 }
 
                 if step.tokenId == blankId {
+                    advance = max(1, step.duration)
                     break
                 } else if step.tokenId == eouId {
                     // EOU detected - signal and stop processing
@@ -119,8 +128,13 @@ public final class RnntDecoder {
                     cState = step.cOut
 
                     symbolsAdded += 1
+                    if step.duration > 0 {
+                        advance = step.duration
+                        break
+                    }
                 }
             }
+            t += advance
         }
 
         return DecodeResult(tokenIds: predictedIds, tokenFrames: predictedFrames, eouDetected: eouDetected)
@@ -132,6 +146,7 @@ public final class RnntDecoder {
         let tokenId: Int32
         let hOut: MLMultiArray
         let cOut: MLMultiArray
+        var duration: Int = 0
     }
 
     /// Reference path: two dispatches per step (decoder, then joint_decision).
@@ -170,7 +185,10 @@ public final class RnntDecoder {
             throw RnntDecoderError.missingOutput("c_out")
         }
 
-        return RnntStepResult(tokenId: tokenIdMultiArray[0].int32Value, hOut: hOut, cOut: cOut)
+        // TDT predicts a duration in encoder frames. Plain RNN-T emits
+        // until a blank or the per-frame symbol cap.
+        let duration = jointOutput.featureValue(for: "duration")?.multiArrayValue?[0].intValue ?? 0
+        return RnntStepResult(tokenId: tokenIdMultiArray[0].int32Value, hOut: hOut, cOut: cOut, duration: duration)
     }
 
     /// Fused path: one dispatch per step. The fused graph internally performs the decoder LSTM
@@ -218,13 +236,16 @@ public final class RnntDecoder {
         // We want encoderOutput[0, :, t]
 
         // Wait, let's check strides.
-        let stride0 = encoderOutput.strides[0].intValue
         let stride1 = encoderOutput.strides[1].intValue
         let stride2 = encoderOutput.strides[2].intValue
 
-        for c in 0..<hiddenDim {
-            let srcIdx = 0 * stride0 + c * stride1 + timeIndex * stride2
-            dstPtr[c] = encoderOutput[srcIdx].floatValue
+        if encoderOutput.dataType == .float32 {
+            let source = encoderOutput.dataPointer.assumingMemoryBound(to: Float.self) + timeIndex * stride2
+            for c in 0..<hiddenDim { dstPtr[c] = source[c * stride1] }
+        } else {
+            for c in 0..<hiddenDim {
+                dstPtr[c] = encoderOutput[c * stride1 + timeIndex * stride2].floatValue
+            }
         }
 
         return stepArray

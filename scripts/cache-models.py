@@ -7,6 +7,12 @@ import base64, concurrent.futures, hashlib, json, pathlib, sys, time, urllib.req
 ROOT=pathlib.Path(__file__).resolve().parent.parent
 catalog=json.loads((ROOT/'iScribr/ModelCatalog.json').read_text());wanted=set(sys.argv[1:])
 models=[m for m in catalog if '--all' in wanted or m['id'] in wanted]
+if '--all' in wanted: models=[m for m in models if not m['id'].endswith('CoreML')]
+for model in models:
+ if model['id'].endswith('CoreML'):
+  base=model['id'][:-6]
+  if base in wanted: raise SystemExit('Cache only one format at a time for '+base)
+  model['id']=base
 root=ROOT/'build/model-cache';root.mkdir(exist_ok=True)
 crc_table=[]
 for i in range(256):

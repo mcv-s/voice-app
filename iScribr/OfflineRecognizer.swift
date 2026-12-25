@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreML
 import Foundation
 import SherpaOnnxC
 #if os(iOS)
@@ -8,6 +9,7 @@ import os
 // Batch models decode bounded audio windows for both files and live captions.
 actor OfflineRecognizer {
     private var loadedModel: CaptionModel?
+    private var native: NativeTransducer?
     private var session: OpaquePointer?
     private var neuralSenseVoice: SenseVoiceNeuralRecognizer?
     private var neuralSenseVoiceFailed = false
@@ -40,7 +42,7 @@ actor OfflineRecognizer {
         let audio = try AVAudioFile(forReading: url)
         var parts: [String] = []
         // Overlap windows and align recognized words at joins, retaining boundary speech.
-        let window: Int64 = 16000 * 25, overlap: Int64 = 16000 * 3
+        let window: Int64 = model.usesCoreMLTransducer ? 16000 * 15 : 16000 * 25, overlap: Int64 = 16000 * 3
         var offset: Int64 = 0
         while offset < audio.length {
             try Task.checkCancellation()
@@ -61,7 +63,9 @@ actor OfflineRecognizer {
     }
 
     func prepareBuffered(model: CaptionModel) async throws {
-        if model.spec?.family == "whisper" {
+        if model.usesCoreMLTransducer {
+            native = try await NativeTransducer(model, streaming: false)
+        } else if model.spec?.family == "whisper" {
             let whisper = TranscriptRefiner()
             try await whisper.prepareRefinement(model: ModelCatalog.file(model, role: "model"))
             bufferedWhisper = whisper
@@ -95,6 +99,12 @@ actor OfflineRecognizer {
     func decodeWindow(_ samples: [Float], model: CaptionModel) async throws -> String {
         try Task.checkCancellation()
         try RuntimeSelection.checkPermit()
+        if model.usesCoreMLTransducer {
+            if native == nil { native = try await NativeTransducer(model, streaming: false) }
+            guard let native else { throw CaptionError.message("Missing native speech engine.") }
+            native.reset()
+            return try await native.decode(samples)
+        }
         if neuralSenseVoice != nil, await RuntimeSelection.coreML(.file) == .cpuOnly { neuralSenseVoice = nil }
         if let neuralSenseVoice {
             do {
@@ -208,5 +218,122 @@ enum TranscriptJoiner {
             words.append(contentsOf: next.dropFirst(match))
         }
         return words.joined(separator: " ")
+    }
+}
+
+/// Shared bounded Core ML transducer for waveform TDT and mel RNN-T bundles.
+/// Decoder state is private to the owning recognizer. Only the large encoder
+/// changes compute units on a background transition.
+final class NativeTransducer {
+    private let tokenizer: Tokenizer
+    private let decoder: RnntDecoder
+    private let encoderURL: URL
+    private var encoder: MLModel?
+    private var units: MLComputeUnits?
+    private let streaming: Bool
+    private let waveform: Bool
+    private var rejected = false
+    private lazy var features = AudioMelSpectrogram()
+
+    init(_ model: CaptionModel, streaming: Bool) async throws {
+        guard #available(iOS 17, macOS 14, *), ModelCatalog.installed(model) else {
+            throw CaptionError.message("Download the compatible speech model first.")
+        }
+        let root = ModelCatalog.directory(model)
+        let tdt = model.spec?.family == "tdtCoreML"
+        waveform = tdt
+        self.streaming = streaming
+        let name = streaming ? "nemotron_unified_encoder_streaming_70_2_5_int8" : "nemotron_unified_encoder_int8"
+        encoderURL = root.appendingPathComponent((tdt ? "MelEncoder" : name) + ".mlmodelc")
+        let config = MLModelConfiguration()
+        config.computeUnits = .cpuOnly
+        func load(_ name: String) throws -> MLModel {
+            try MLModel(contentsOf: root.appendingPathComponent(name + ".mlmodelc"), configuration: config)
+        }
+        tokenizer = try Tokenizer(vocabPath: root.appendingPathComponent(tdt ? "parakeet_v3_vocab.json" : "vocab.json"))
+        guard tokenizer.vocabulary.count == (tdt ? 8192 : 4095) else {
+            throw CaptionError.message("Incompatible speech vocabulary.")
+        }
+        decoder = try RnntDecoder(decoderModel: load(tdt ? "Decoder" : "nemotron_unified_decoder"),
+            jointModel: load(tdt ? "JointDecisionv3" : "nemotron_unified_joint_decision_single_step"),
+            blank: Int32(tokenizer.vocabulary.count), eou: -1, layers: 2, symbolLimit: 10)
+    }
+
+    func reset() { decoder.resetState() }
+
+    private func scalar(_ value: Int) throws -> MLMultiArray {
+        let array = try MLMultiArray(shape: [1], dataType: .int32)
+        array[0] = NSNumber(value: value)
+        return array
+    }
+
+    private func input(_ samples: [Float]) throws -> MLFeatureProvider {
+        if waveform {
+            let signal = try MLMultiArray(shape: [1, 240000], dataType: .float32)
+            let out = signal.dataPointer.assumingMemoryBound(to: Float.self)
+            samples.withUnsafeBufferPointer { out.update(from: $0.baseAddress!, count: $0.count) }
+            (out + samples.count).update(repeating: 0, count: 240000 - samples.count)
+            return try MLDictionaryFeatureProvider(dictionary: ["audio_signal": signal, "audio_length": scalar(samples.count)])
+        }
+        let frames = streaming ? 617 : 1501
+        let values = features.computeFlat(audio: samples)
+        let n = min(frames, min(values.numFrames, samples.count / 160 + 1))
+        let mel = try MLMultiArray(shape: [1, 128, NSNumber(value: frames)], dataType: .float32)
+        let out = mel.dataPointer.assumingMemoryBound(to: Float.self)
+        out.update(repeating: 0, count: mel.count)
+        for bin in 0..<128 {
+            let base = bin * values.numFrames
+            let row = values.mel[base..<(base + n)]
+            let mean = row.reduce(0, +) / Float(n)
+            let variance = row.reduce(Float.zero) { $0 + ($1 - mean) * ($1 - mean) } / Float(max(1, n - 1))
+            let scale = 1 / (sqrt(variance) + 1e-5)
+            for frame in 0..<n { out[bin * frames + frame] = (row[base + frame] - mean) * scale }
+        }
+        return try MLDictionaryFeatureProvider(dictionary: ["mel": mel, "mel_length": scalar(n), "prompt_id": scalar(127)])
+    }
+
+    private func predict(_ input: MLFeatureProvider, units requested: MLComputeUnits) throws -> MLFeatureProvider {
+        if encoder == nil || units != requested {
+            let config = MLModelConfiguration()
+            config.computeUnits = requested
+            encoder = nil
+            encoder = try MLModel(contentsOf: encoderURL, configuration: config)
+            units = requested
+        }
+        guard let encoder else { throw CaptionError.message("The speech encoder is unavailable.") }
+        return try encoder.prediction(from: input)
+    }
+
+    func decode(_ samples: [Float]) async throws -> String {
+        guard !samples.isEmpty else { return "" }
+        guard samples.count <= (streaming ? 98560 : 240000) else {
+            throw CaptionError.message("Speech window exceeds encoder capacity.")
+        }
+        try Task.checkCancellation()
+        let requested = rejected ? MLComputeUnits.cpuOnly : await RuntimeSelection.coreML(streaming ? .live : .file)
+        let inputs = try input(samples)
+        let output: MLFeatureProvider
+        do { output = try predict(inputs, units: requested) }
+        catch where requested != .cpuOnly {
+            try Task.checkCancellation()
+            if RuntimeSelection.calibration != nil { throw error }
+            rejected = true
+            output = try predict(inputs, units: .cpuOnly)
+        }
+        try RuntimeSelection.checkPermit()
+        guard let encoded = output.featureValue(for: "encoder")?.multiArrayValue,
+              let count = output.featureValue(for: "encoder_length")?.multiArrayValue?[0].intValue,
+              encoded.shape.count == 3, encoded.shape[1].intValue == 1024,
+              count >= 0, count <= encoded.shape[2].intValue else {
+            throw CaptionError.message("Unexpected speech encoder output.")
+        }
+        let ids = try decoder.decodeWithEOU(encoderOutput: encoded, skipFrames: streaming ? 70 : 0,
+                                            validOutLen: streaming ? min(72, count) : count).tokenIds
+        let speech = ids.filter { id in
+            guard let token = tokenizer.rawToken(for: id) else { return false }
+            return !(token.hasPrefix("<") && token.hasSuffix(">"))
+        }
+        if streaming { return speech.compactMap { tokenizer.rawToken(for: $0) }.joined().replacingOccurrences(of: "▁", with: " ") }
+        return tokenizer.decode(ids: speech)
     }
 }

@@ -1,6 +1,7 @@
 #if DEBUG
 import Foundation
 import Darwin
+import AVFoundation
 
 private actor FirstOutput {
     private(set) var time: Double?
@@ -43,14 +44,35 @@ enum SpeechBenchmark {
                 guard let model = CaptionModel(rawValue: String(id)), ModelCatalog.installed(model) else {
                     throw CaptionError.message("Missing benchmark weights for \(id)")
                 }
+                if model.spec?.family == "unifiedCoreML" {
+                    let file = try AVAudioFile(forReading: root.appendingPathComponent("clip-1.wav"))
+                    let engine = CaptionEngine()
+                    try await engine.start(model: model)
+                    guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 4096) else {
+                        throw CaptionError.message("Failed to allocate streaming benchmark audio.")
+                    }
+                    while file.framePosition < file.length {
+                        let samples = try FileTranscriber.read(file, into: buffer, count: min(4096, file.length - file.framePosition))
+                        _ = try await engine.accept(samples)
+                    }
+                    let live = try await engine.accept([], final: true)
+                    let error = wordError(live.text, repeats: 1)
+                    let ok = error < 0.35 && !live.lines.isEmpty
+                    records.append(["model": String(id), "trial": "stream", "word_error_rate": error, "pass": ok])
+                    passed = passed && ok
+                    await engine.cancel()
+                }
                 let worker = FileTranscriber(reusesModels: true)
-                for (trial, copies) in [1, 1, 5].enumerated() {
+                var baseline: FileTranscription?
+                for (trial, copies) in [1, 1, 5, 5].enumerated() {
                     let source = root.appendingPathComponent("clip-\(copies).wav")
                     let checkpoint = root.appendingPathComponent("\(id)-\(trial).checkpoint")
                     let first = FirstOutput()
                     let start = process.systemUptime
-                    let result = try await worker.transcribe(source, model: model, checkpointURL: checkpoint) {
-                        _, delta in await first.receive(delta)
+                    let result = try await RuntimeSelection.$serialAudio.withValue(trial == 2) {
+                        try await worker.transcribe(source, model: model, checkpointURL: checkpoint) {
+                            _, delta in await first.receive(delta)
+                        }
                     }
                     let elapsed = process.systemUptime - start
                     var usage = rusage()
@@ -60,13 +82,15 @@ enum SpeechBenchmark {
                     let wer = wordError(result.text, repeats: copies)
                     let valid = result.cues.allSatisfy { $0.start >= 0 && $0.end > $0.start && $0.end <= result.duration + 0.01 }
                     let latency = await first.time.map { $0 - start }
-                    let ok = recovered && valid && latency != nil && wer < 0.35
+                    if trial == 2 { baseline = result }
+                    let parity = baseline.map { wordError($0.text, repeats: copies) >= wer } ?? true
+                    let ok = recovered && valid && latency != nil && wer < 0.35 && parity
                     let record: [String: Any] = [
-                        "model": String(id), "trial": ["cold","repeat","gaps"][trial], "pass": ok,
+                        "model": String(id), "trial": ["cold","repeat","serial_gaps","gaps"][trial], "pass": ok,
                         "duration": result.duration, "elapsed": elapsed, "first_text": latency ?? -1,
                         "audio_seconds_per_second": result.duration / max(elapsed, 0.000001),
                         "process_peak_bytes": usage.ru_maxrss, "word_error_rate": wer,
-                        "cue_offsets_valid": valid, "recovered": recovered, "thermal": process.thermalState.rawValue
+                        "no_accuracy_loss": parity, "cue_offsets_valid": valid, "recovered": recovered, "thermal": process.thermalState.rawValue
                     ]
                     records.append(record)
                     passed = passed && ok

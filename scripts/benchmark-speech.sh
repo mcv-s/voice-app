@@ -4,9 +4,10 @@ cd "$(dirname "$0")/.."
 mkdir -p build
 qa=$(mktemp -d "$PWD/build/benchmark.XXXXXX")
 export ISCRIBR_QA_DIRECTORY="$qa"
-export QA_MODELS="${QA_MODELS:-zipformerKroko whisperTiny}"
+export QA_MODELS="${QA_MODELS:-zipformerKroko whisperTiny parakeetV3CoreML nemotronUnified}"
 read -ra models <<< "$QA_MODELS"
 python3 scripts/cache-models.py "${models[@]}"
+export QA_MODELS="${QA_MODELS/parakeetV3CoreML/parakeetV3}"
 ln -s "$PWD/build/model-cache" "$qa/Models"
 curl -fsSL --retry 3 https://raw.githubusercontent.com/ggml-org/whisper.cpp/306c88f4d1286aec1bf96e544632897886af5501/samples/jfk.wav -o "$qa/clip-1.wav"
 echo "59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e  $qa/clip-1.wav" | shasum -a 256 -c -

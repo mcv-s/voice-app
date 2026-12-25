@@ -4,6 +4,7 @@ import Speech
 actor CaptionEngine {
     private var sherpa: StreamingRecognizer?
     private var moonshine: MoonshineRecognizer?
+    private var unified: UnifiedStream?
     private var eou: ParakeetEOURecognizer?
     private var buffered: BufferedCaptionRecognizer?
     private let apple = AppleCaptionEngine()
@@ -30,6 +31,8 @@ actor CaptionEngine {
         } else if model == .parakeetEOU {
             let engine = ParakeetEOURecognizer(); eou = engine
             try await engine.start(model: model)
+        } else if model.spec?.family == "unifiedCoreML" {
+            unified = try await UnifiedStream(model: model)
         } else if model.isLive {
             let engine = StreamingRecognizer(); sherpa = engine
             try await engine.start(model: model)
@@ -43,6 +46,7 @@ actor CaptionEngine {
         acceptedEnd += Double(samples.count) / 16000
         let result: CaptionResult
         if let moonshine { result = try await moonshine.accept(samples, final: final, incremental: incremental) }
+        else if let unified { result = try await unified.accept(samples, final: final, incremental: incremental) }
         else if let eou { result = try await eou.accept(samples, final: final, incremental: incremental) }
         else if let sherpa { result = try await sherpa.accept(samples, final: final, incremental: incremental) }
         else if let buffered { result = try await buffered.accept(samples, final: final, incremental: incremental) }
@@ -97,6 +101,7 @@ actor CaptionEngine {
         if let moonshine { try await moonshine.resetStream() }
         else if let sherpa { try await sherpa.start(model: model) }
         else if let eou { try await eou.resetStream() }
+        else if let unified { await unified.reset() }
         else if let buffered { await buffered.reset() }
         else { try await apple.start(incremental: incremental) }
     }
@@ -106,6 +111,7 @@ actor CaptionEngine {
         if let moonshine { try await moonshine.resetStream() }
         else if let sherpa { try await sherpa.start(model: model) }
         else if let eou { try await eou.resetStream() }
+        else if let unified { await unified.reset() }
         else if let buffered { await buffered.reset() }
         else { try await apple.start() }
     }
@@ -114,7 +120,7 @@ actor CaptionEngine {
         return nil
     }
     func cancel() async {
-        sherpa = nil; moonshine = nil; eou = nil; buffered = nil
+        sherpa = nil; moonshine = nil; eou = nil; unified = nil; buffered = nil
         history = []; epochLines = []; livePartial = nil
         await apple.cancel()
     }
@@ -266,5 +272,64 @@ private actor AppleCaptionEngine {
         generation = UUID()
         task?.cancel(); task = nil; request = nil
         completedLines = []; currentWords = ""
+    }
+}
+
+/// 70 left, two owned and five right-context frames at 80 ms per frame.
+/// The predictor carries state only for the owned frames.
+private actor UnifiedStream {
+    private let decoder: NativeTransducer
+    private var buffer = [Float](repeating: 0, count: 70 * 1280)
+    private var consumed = 0
+    private var received = 0
+    private var start = 0
+    private var current = ""
+    private var committed = [RecognitionLine]()
+
+    init(model: CaptionModel) async throws {
+        decoder = try await NativeTransducer(model, streaming: true)
+    }
+
+    func reset() {
+        decoder.reset()
+        buffer = [Float](repeating: 0, count: 70 * 1280)
+        consumed = 0
+        received = 0
+        start = 0
+        current = ""
+        committed = []
+    }
+
+    func accept(_ samples: [Float], final: Bool, incremental: Bool) async throws -> CaptionResult {
+        let began = ProcessInfo.processInfo.systemUptime
+        received += samples.count
+        buffer.append(contentsOf: samples)
+        var changes: [RecognitionLine] = []
+        if final { buffer.append(contentsOf: repeatElement(0, count: 7 * 1280)) }
+        var head = 0
+        while buffer.count - head >= 98560 && consumed < received {
+            try Task.checkCancellation()
+            current += try await decoder.decode(Array(buffer[head..<(head + 98560)]))
+            head += 2560
+            consumed = min(received, consumed + 2560)
+            let text = current.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            let done = (final && consumed == received) || (text.last.map { ".?!。！？".contains($0) } == true)
+                || (consumed - start > 16000 * 12 && current.last?.isWhitespace == true)
+            let line = RecognitionLine(id: "unified-\(start)", text: text, start: Double(start) / 16000,
+                                       end: Double(consumed) / 16000, complete: done)
+            if done {
+                if !incremental { committed.append(line) }
+                changes.append(line)
+                start = consumed
+                current = ""
+            } else if buffer.count - head < 98560 {
+                changes.append(line)
+            }
+        }
+        if head > 0 { buffer.removeFirst(head) }
+        let rows = incremental ? changes : committed + changes.filter { !$0.complete }
+        return CaptionResult(text: rows.map(\.text).joined(separator: "\n"),
+            decodeSeconds: ProcessInfo.processInfo.systemUptime - began, lines: rows)
     }
 }

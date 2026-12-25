@@ -83,6 +83,7 @@ struct CaptionModel: RawRepresentable, CaseIterable, Identifiable, Codable, Hash
     static let parakeet110 = Self(id: "parakeet110")
     static let parakeetUnified = Self(id: "parakeetUnified")
     static let parakeetV2 = Self(id: "parakeetV2")
+    static let nemotronUnified = Self(id: "nemotronUnified")
     static let parakeetV3 = Self(id: "parakeetV3")
     static let parakeetRedux = Self(id: "parakeetRedux")
     static let senseVoice = Self(id: "senseVoice")
@@ -105,7 +106,7 @@ struct CaptionModel: RawRepresentable, CaseIterable, Identifiable, Codable, Hash
     private static let builtIn: [Self] = [
         .zipformer, .apple, .moonshineSmall, .moonshineMedium, .moonshineTiny,
         .parakeetEOU, .zipformerKroko, .fastConformer, .fastConformerCTC, .nemotron,
-        .parakeet110, .parakeetUnified, .parakeetV2, .parakeetV3, .parakeetRedux,
+        .parakeet110, .parakeetUnified, .parakeetV2, .parakeetV3, .parakeetRedux, .nemotronUnified,
         .senseVoice, .qwen, .notesAI, .notesQwenSmall, .notesQwenLarge,
         .speakers, .whisperTiny, .whisperBase, .whisperBaseFull, .whisperSmall,
         .whisperMedium, .whisperLarge, .whisperTurbo, .distilSmall, .cohereTranscribe2,
@@ -115,11 +116,24 @@ struct CaptionModel: RawRepresentable, CaseIterable, Identifiable, Codable, Hash
     static var allCases: [Self] { builtIn + ModelCatalog.linkedModels }
 
     var id: String { rawValue }
-    var spec: ModelSpec? { isLinked ? ModelCatalog.linkedSpec(self) : ModelCatalog.specs[rawValue] }
+    var spec: ModelSpec? {
+        if isLinked { return ModelCatalog.linkedSpec(self) }
+        guard let original = ModelCatalog.specs[rawValue], let alternative = ModelCatalog.specs[rawValue + "CoreML"],
+              #available(iOS 17, macOS 14, *) else { return ModelCatalog.specs[rawValue] }
+        // Keep the installed format and its checkpoint receipt across OS updates.
+        // Only a fresh download selects a variant based on hardware.
+        let root = ModelCatalog.directory(self)
+        if FileManager.default.fileExists(atPath: root.appendingPathComponent("installed.txt").path) {
+            return FileManager.default.fileExists(atPath: root.appendingPathComponent(alternative.files[0].path).path)
+                ? alternative : original
+        }
+        return HardwareMonitor.neural ? alternative : original
+    }
+    var usesCoreMLTransducer: Bool { spec?.family == "tdtCoreML" || spec?.family == "unifiedCoreML" }
     var title: String { self == .zipformer ? "Zipformer · original" : self == .apple ? "Apple Speech" : spec?.title ?? rawValue }
     var details: String { self == .apple ? "On-device only. Requires Apple's installed English language resources." : spec?.detail ?? "" }
     var isLive: Bool { self == .zipformer || self == .apple || spec?.live == true }
-    var isSupported: Bool { if self == .parakeetEOU { if #available(iOS 17, *) { return true }; return false }; return true }
+    var isSupported: Bool { if self == .parakeetEOU || self == .nemotronUnified { if #available(iOS 17, *) { return true }; return false }; return true }
     var usesSentenceCase: Bool { self == .zipformer || [.fastConformer, .fastConformerCTC, .nemotron, .parakeetEOU].contains(self) }
     var isNotesAI: Bool { self == .notesAI || self == .notesQwenSmall || self == .notesQwenLarge }
     var isSpeechModel: Bool { !isNotesAI && self != .speakers }
