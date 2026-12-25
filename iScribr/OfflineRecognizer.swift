@@ -9,7 +9,15 @@ import os
 // Batch models decode bounded audio windows for both files and live captions.
 actor OfflineRecognizer {
     private var loadedModel: CaptionModel?
-    private var native: NativeTransducer?
+    private var native: (model: CaptionModel, engine: NativeTransducer)?
+
+    private func nativeEngine(for model: CaptionModel) async throws -> NativeTransducer {
+        if let native, native.model == model { return native.engine }
+        native = nil
+        let engine = try await NativeTransducer(model, streaming: false)
+        native = (model, engine)
+        return engine
+    }
     private var session: OpaquePointer?
     private var neuralSenseVoice: SenseVoiceNeuralRecognizer?
     private var neuralSenseVoiceFailed = false
@@ -64,7 +72,7 @@ actor OfflineRecognizer {
 
     func prepareBuffered(model: CaptionModel) async throws {
         if model.usesCoreMLTransducer {
-            native = try await NativeTransducer(model, streaming: false)
+            _ = try await nativeEngine(for: model)
         } else if model.spec?.family == "whisper" {
             let whisper = TranscriptRefiner()
             try await whisper.prepareRefinement(model: ModelCatalog.file(model, role: "model"))
@@ -100,8 +108,7 @@ actor OfflineRecognizer {
         try Task.checkCancellation()
         try RuntimeSelection.checkPermit()
         if model.usesCoreMLTransducer {
-            if native == nil { native = try await NativeTransducer(model, streaming: false) }
-            guard let native else { throw CaptionError.message("Missing native speech engine.") }
+            let native = try await nativeEngine(for: model)
             native.reset()
             return try await native.decode(samples)
         }

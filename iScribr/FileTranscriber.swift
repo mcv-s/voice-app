@@ -4,6 +4,9 @@ import Speech
 import CryptoKit
 
 actor FileTranscriber {
+    #if DEBUG
+    @TaskLocal static var simulateGPUFailure = false
+    #endif
     private enum LoadedModel {
         case streaming(CaptionEngine)
         case offline(OfflineRecognizer)
@@ -219,7 +222,7 @@ actor FileTranscriber {
         try Task.checkCancellation()
         try await RuntimeSelection.atBoundary()
         #if DEBUG
-        if RuntimeSelection.plan?.useGPU == true, ProcessInfo.processInfo.arguments.contains("--fail-accelerator") {
+        if RuntimeSelection.plan?.useGPU == true, Self.simulateGPUFailure || ProcessInfo.processInfo.arguments.contains("--fail-accelerator") {
             throw RetryOnCPU()
         }
         #endif

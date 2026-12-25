@@ -66,6 +66,7 @@ enum SpeechBenchmark {
                 }
                 let worker = FileTranscriber(reusesModels: true)
                 var baseline: FileTranscription?
+                var shortText = ""
                 for (trial, copies) in [1, 1, 5, 5].enumerated() {
                     let source = root.appendingPathComponent("clip-\(copies).wav")
                     let checkpoint = root.appendingPathComponent("\(id)-\(trial).checkpoint")
@@ -84,6 +85,7 @@ enum SpeechBenchmark {
                     let wer = wordError(result.text, repeats: copies)
                     let valid = result.cues.allSatisfy { $0.start >= 0 && $0.end > $0.start && $0.end <= result.duration + 0.01 }
                     let latency = await first.time.map { $0 - start }
+                    if trial == 0 { shortText = result.text }
                     if trial == 2 { baseline = result }
                     let parity = baseline.map { wordError($0.text, repeats: copies) >= wer } ?? true
                     let ok = recovered && valid && latency != nil && wer < 0.35 && parity
@@ -111,6 +113,26 @@ enum SpeechBenchmark {
                             records.append(["model": String(id), "trial": "ort_coreml_request", "rejected": true])
                         }
                     }
+                }
+                await worker.releaseModel()
+                let plans = await InferenceCoordinator.shared.options(model, on: hardware)
+                let forceFailure = model == .whisperTiny && plans.first?.useGPU == true
+                if model.usesCoreMLTransducer || forceFailure {
+                    let route = forceFailure ? "metal_failure_retry" : "cpu_only"
+                    let source = root.appendingPathComponent("clip-1.wav")
+                    let checkpoint = root.appendingPathComponent("\(id)-fallback.checkpoint")
+                    let start = process.systemUptime
+                    let candidate = forceFailure ? nil : plans.first(where: { $0.device == .cpu })
+                    let result = try await FileTranscriber.$simulateGPUFailure.withValue(forceFailure) {
+                        try await RuntimeSelection.$calibration.withValue(candidate) {
+                            try await FileTranscriber().transcribe(source, model: model, checkpointURL: checkpoint) { _, _ in }
+                        }
+                    }
+                    let wer = wordError(result.text, repeats: 1)
+                    let ok = wer <= wordError(shortText, repeats: 1) && !result.cues.isEmpty
+                    records.append(["model": String(id), "trial": route, "word_error_rate": wer,
+                                    "elapsed": process.systemUptime - start, "equivalent": result.text == shortText, "pass": ok])
+                    passed = passed && ok
                 }
             }
         } catch {
