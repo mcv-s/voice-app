@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: apple-qa-${{ github.ref }}
+  group: apple-qa-intel-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -23,7 +23,7 @@ jobs:
       - run: bash scripts/test-adaptive.sh
 
   regressions:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
     timeout-minutes: 15
@@ -44,7 +44,8 @@ jobs:
       fail-fast: false
       matrix:
         platform: [macOS, iOS]
-    runs-on: macos-15
+    # Cross-compile Apple silicon binaries independently of ARM runner availability.
+    runs-on: macos-15-intel
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
     timeout-minutes: 45
@@ -63,8 +64,8 @@ jobs:
         run: |
           bash scripts/setup-mac-runtimes.sh
           xcodebuild -quiet -project iScribrMac.xcodeproj -scheme iScribrMac \
-            -configuration Debug -destination 'platform=macOS,arch=arm64' \
-            -derivedDataPath build/mac CODE_SIGNING_ALLOWED=NO build
+            -configuration Debug -destination 'generic/platform=macOS' \
+            -derivedDataPath build/mac ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO build
       - name: Prepare iOS frameworks
         id: ios
         if: matrix.platform == 'iOS'
