@@ -44,6 +44,17 @@ enum StoreTests {
         try store.write(url, trashed)
         let deleted = try reopened()
         precondition(deleted == trashed)
+        let rollback = dir.appendingPathComponent("rollback")
+        let export = Process()
+        export.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        export.arguments = ["python3", "scripts/export-legacy-archive.py", url.path + ".sqlite3", rollback.path]
+        try export.run()
+        export.waitUntilExit()
+        precondition(export.terminationStatus == 0)
+        struct Legacy: Decodable { let jobs: [Entry]; let deletedBatches: [[Entry]] }
+        let exported = try JSONDecoder().decode(Legacy.self, from: Data(contentsOf: rollback.appendingPathComponent("queue.json")))
+        precondition([exported.jobs] + exported.deletedBatches == trashed)
+        print("PASS read-only rollback export captures latest WAL edits and trash batches")
         try store.write(url, [changed])
         let restored = try reopened()
         precondition(restored == [changed])
@@ -56,6 +67,19 @@ enum StoreTests {
         let backup = try Data(contentsOf: url)
         precondition(final == restored && backup == legacy)
         print("PASS deletion batches, undo, stale edit invalidation and original backup")
+
+        store.beginReset()
+        do { try store.write(url, [[]]); preconditionFailure() } catch {}
+        try FileManager.default.removeItem(at: url.appendingPathExtension("sqlite3"))
+        do { _ = try reopened(); preconditionFailure() } catch let error as CocoaError {
+            precondition(error.code == .fileReadNoSuchFile)
+        }
+        try FileManager.default.removeItem(at: url.appendingPathExtension("sqlite3.activated"))
+        store.didReset()
+        try store.write(url, [[], []])
+        let empty = try reopened()
+        precondition(empty == [[], []])
+        print("PASS reset closes handles, missing database rejects stale legacy restore, two empty lists survive reset")
 
         let bad = dir.appendingPathComponent("corrupt.json")
         let db = bad.appendingPathExtension("sqlite3")

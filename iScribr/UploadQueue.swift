@@ -735,6 +735,7 @@ final class UploadQueue: ObservableObject {
     func reset() async {
         await cloud.suspendForReset()
         generation = UUID(); task?.cancel(); await task?.value; task = nil
+        completionCommit.beginReset()
         jobs = []; deletedBatches = []; canUndoDelete = false; paused = false
     }
 }

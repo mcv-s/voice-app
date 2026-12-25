@@ -842,6 +842,7 @@ final class VoiceStore: ObservableObject {
         do {
             await cloudSync.suspendForReset()
             await liveActivity.clearOrphans()
+            libraryCommit.beginReset()
             if FileManager.default.fileExists(atPath: Self.directory.path) { try FileManager.default.removeItem(at: Self.directory) }
             if FileManager.default.fileExists(atPath: RefinementAudio.directory.path) { try FileManager.default.removeItem(at: RefinementAudio.directory) }
             try FileManager.default.createDirectory(at: Self.directory, withIntermediateDirectories: true)

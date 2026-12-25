@@ -23,6 +23,9 @@ final class IndexedArchive<Row: LibraryRow> {
     func invalidate() { revision &+= 1; searchCache = nil }
     func protectUnreadableArchive() { protected = true; invalidate() }
     func requireWritable() throws { if protected { throw CocoaError(.fileReadCorruptFile) } }
+    /// Close WAL handles before removing the local directory. If the reset
+    /// fails partway through, reopen on relaunch before accepting any writes.
+    func beginReset() { protectUnreadableArchive(); db = nil }
     func didReset() { invalidate(); db = nil; previous = [:]; order = []; protected = false }
 
     /// Never replace an unreadable database with legacy content. Migration
@@ -31,7 +34,11 @@ final class IndexedArchive<Row: LibraryRow> {
         try requireWritable()
         do {
             let url = legacy.appendingPathExtension("sqlite3")
+            let marker = url.appendingPathExtension("activated")
             if !FileManager.default.fileExists(atPath: url.path) {
+                guard !FileManager.default.fileExists(atPath: marker.path) else {
+                    throw CocoaError(.fileReadNoSuchFile)
+                }
                 let groups = try migrate()
                 let temp = url.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).migrating")
                 defer { try? FileManager.default.removeItem(at: temp) }
@@ -45,6 +52,9 @@ final class IndexedArchive<Row: LibraryRow> {
             let connection = try LibraryDatabase(url, create: false)
             let groups = try Self.load(connection)
             let snapshot = try Self.prepare(groups, previous: [:], encoding: false)
+            if !FileManager.default.fileExists(atPath: marker.path) {
+                try Data("1".utf8).write(to: marker, options: .atomic)
+            }
             order = snapshot.layout
             previous = snapshot.rows
             db = connection
@@ -105,7 +115,7 @@ final class IndexedArchive<Row: LibraryRow> {
         try requireWritable()
         if db == nil {
             // A new empty store can be needed after the explicit local reset.
-            _ = try open(url) { [[]] }
+            _ = try open(url) { plan.layout.map { _ in [] } }
         }
         guard let db else { throw CocoaError(.fileWriteUnknown) }
         let layout = order == plan.layout ? nil : try JSONEncoder().encode(plan.layout)
@@ -202,7 +212,10 @@ private final class LibraryDatabase {
             try run("PRAGMA user_version=1")
         } else {
             guard try integer("PRAGMA user_version") == 1 else { throw CocoaError(.fileReadCorruptFile) }
-            try run("PRAGMA journal_mode=WAL")
+            try query("PRAGMA journal_mode=WAL") { stmt in
+                guard sqlite3_step(stmt) == SQLITE_ROW, let mode = sqlite3_column_text(stmt, 0),
+                      String(cString: mode).lowercased() == "wal" else { throw CocoaError(.fileWriteUnknown) }
+            }
         }
         fullText = try integer("SELECT count(*) FROM sqlite_master WHERE name='terms'") == 1
     }
