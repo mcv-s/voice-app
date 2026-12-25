@@ -26,7 +26,7 @@ enum UploadStatus: String, Codable {
         }
     }
 }
-struct UploadJob: Identifiable, Codable, Sendable {
+struct UploadJob: Identifiable, Codable, Equatable, Sendable {
     var id = UUID()
     var name: String
     var file: String

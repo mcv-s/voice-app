@@ -3,12 +3,13 @@ import AVFoundation
 import Combine
 import UniformTypeIdentifiers
 
-struct WatchOrigin: Codable, Sendable {
+struct WatchOrigin: Codable, Equatable, Sendable {
     var folderID: UUID
     var filename: String
     var fingerprint: String
 }
-struct MacUpload: Identifiable, Codable, Sendable {
+struct MacUpload: LibraryRow {
+    var searchableText: String { job.searchableText }
     var job: UploadJob
     var watch: WatchOrigin?
     var exported: [String] = []
@@ -42,7 +43,8 @@ final class MacStore: ObservableObject {
     private var activity: NSObjectProtocol?
     nonisolated static let directory = AppStoragePaths.directory.appendingPathComponent("Uploads", isDirectory: true)
     let preview = TranscriptionPreview()
-    private let completionCommit = ArchiveCommit()
+    private let completionCommit = IndexedArchive<MacUpload>()
+    func matching(_ query: String) -> Set<UUID>? { completionCommit.search(query) }
     private var manifest: URL { Self.directory.appendingPathComponent("mac-queue.json") }
     var active: MacUpload? { uploads.first { $0.job.status == .transcribing } }
     var pendingCount: Int { uploads.filter { $0.job.status == .queued || $0.job.status == .transcribing }.count }
@@ -53,17 +55,20 @@ final class MacStore: ObservableObject {
         UploadPreferences.migrateDefault()
         do {
             try FileManager.default.createDirectory(at: Self.directory, withIntermediateDirectories: true)
-            if FileManager.default.fileExists(atPath: manifest.path) {
-                let saved = try JSONDecoder().decode(MacQueueArchive.self, from: Data(contentsOf: manifest))
-                uploads = saved.uploads; deleted = saved.deleted
-            } else {
-                let legacy = Self.directory.appendingPathComponent("queue.json")
-                if let data = try? Data(contentsOf: legacy) {
-                    if let saved = try? JSONDecoder().decode(LegacyQueueArchive.self, from: data) {
-                        uploads = saved.jobs.map { MacUpload(job: $0) }; deleted = saved.deletedBatches.map { $0.map { MacUpload(job: $0) } }
-                    } else if let jobs = try? JSONDecoder().decode([UploadJob].self, from: data) { uploads = jobs.map { MacUpload(job: $0) } }
+            let groups = try completionCommit.open(manifest) {
+                if FileManager.default.fileExists(atPath: manifest.path) {
+                    let saved = try JSONDecoder().decode(MacQueueArchive.self, from: Data(contentsOf: manifest))
+                    return [saved.uploads] + saved.deleted
                 }
+                let legacy = Self.directory.appendingPathComponent("queue.json")
+                guard FileManager.default.fileExists(atPath: legacy.path) else { return [[]] }
+                let data = try Data(contentsOf: legacy)
+                let saved = try? JSONDecoder().decode(LegacyQueueArchive.self, from: data)
+                let active = try saved?.jobs ?? JSONDecoder().decode([UploadJob].self, from: data)
+                return ([active] + (saved?.deletedBatches ?? [])).map { $0.map { MacUpload(job: $0) } }
             }
+            uploads = groups[0]
+            deleted = Array(groups.dropFirst())
             for index in uploads.indices {
                 let job = uploads[index].job
                 if job.status == .complete { removeWork(job.id) }
@@ -134,7 +139,7 @@ final class MacStore: ObservableObject {
     @discardableResult func persist(notifyCloud: Bool = true, restoring: Set<UUID> = []) -> Bool {
         completionCommit.invalidate()
         do { try completionCommit.requireWritable()
-            try JSONEncoder().encode(MacQueueArchive(uploads: uploads, deleted: deleted)).write(to: manifest, options: .atomic)
+            try completionCommit.write(manifest, [uploads] + deleted)
             if notifyCloud { cloud.update(uploads.map(\.job), deleted: deleted.flatMap { $0 }.map(\.job), restoring: restoring) }
             return true
         }
@@ -261,7 +266,7 @@ final class MacStore: ObservableObject {
                 self.uploads[starting].job.message = "Preparing audio…"
                 do {
                     try await self.completionCommit.save(self.manifest, snapshot: {
-                        MacQueueArchive(uploads: self.uploads, deleted: self.deleted)
+                        [self.uploads] + self.deleted
                     }, current: {
                         token == self.generation && self.item(next.id)?.job.status == .transcribing
                     })
@@ -316,7 +321,7 @@ final class MacStore: ObservableObject {
                             var entries = self.uploads
                             guard let index = entries.firstIndex(where: { $0.id == next.id }) else { throw CancellationError() }
                             entries[index] = finished
-                            return MacQueueArchive(uploads: entries, deleted: self.deleted)
+                            return [entries] + self.deleted
                         }, finalizing: true, current: {
                             token == self.generation && self.item(next.id)?.job.status == .transcribing
                         })
@@ -360,7 +365,7 @@ final class MacStore: ObservableObject {
             return Task { result }
         }
         return completionCommit.edit(manifest, snapshot: {
-            MacQueueArchive(uploads: self.uploads, deleted: self.deleted)
+            [self.uploads] + self.deleted
         }, current: {
             guard let job = self.item(id)?.job, job.status == .complete else { return false }
             return job.transcript?.text == text && (job.transcript?.cues ?? []) == validated

@@ -88,7 +88,7 @@ final class VoiceStore: ObservableObject {
     private var asksToKeepStoppedRecording = false
     @Published private(set) var activeRecordingID: UUID?
     private var sessionCaptionModel: CaptionModel = .zipformer
-    private let libraryCommit = ArchiveCommit()
+    private let libraryCommit = IndexedArchive<Transcript>()
     private let checkpointWriter = RecordingCheckpoint(directory: VoiceStore.directory)
     private let recognizer = CaptionEngine()
     private let audio = AudioCapture()
@@ -105,14 +105,20 @@ final class VoiceStore: ObservableObject {
         selectedModel = CaptionModel(rawValue: UserDefaults.standard.string(forKey: "captionModel") ?? "") ?? .fastConformer
         do {
             try FileManager.default.createDirectory(at: Self.directory, withIntermediateDirectories: true)
-            if FileManager.default.fileExists(atPath: trashURL.path) {
-                deletedRecordings = try JSONDecoder().decode([Transcript].self, from: Data(contentsOf: trashURL))
+            let groups = try libraryCommit.open(historyURL) {
+                func legacy(_ url: URL) throws -> [Transcript] {
+                    guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+                    return try JSONDecoder().decode([Transcript].self, from: Data(contentsOf: url))
+                }
+                let trash = try legacy(trashURL)
+                let removed = Set(trash.map(\.id))
+                return [try legacy(historyURL).filter { !removed.contains($0.id) }, trash]
             }
-            if dateLegacyDeletedRecordings() { _ = writeTrash(deletedRecordings) }
-            if FileManager.default.fileExists(atPath: historyURL.path) {
-                recordings = try JSONDecoder().decode([Transcript].self, from: Data(contentsOf: historyURL))
-                let trashedIDs = Set(deletedRecordings.map(\.id))
-                recordings.removeAll { trashedIDs.contains($0.id) }
+            guard groups.count == 2 else { throw CocoaError(.fileReadCorruptFile) }
+            recordings = groups[0]
+            deletedRecordings = groups[1]
+            let dated = dateLegacyDeletedRecordings()
+            if !recordings.isEmpty {
                 var recoveredLegacyRecording = false
                 for index in recordings.indices where recordings[index].unfinished == true {
                     if let url = audioURL(for: recordings[index]), let audio = try? AVAudioFile(forReading: url) {
@@ -123,7 +129,7 @@ final class VoiceStore: ObservableObject {
                 }
                 if recoveredLegacyRecording { persist() }
             }
-            if applyClearedRecordings() { persist(); persistTrash() }
+            if applyClearedRecordings() || dated { persist() }
             recoverRecordingCheckpoints()
             recoverTemporaryAudio()
         } catch { libraryCommit.protectUnreadableArchive(); self.error = "Couldn't read saved transcripts: \(error.localizedDescription)" }
@@ -385,7 +391,7 @@ final class VoiceStore: ObservableObject {
                 try await libraryCommit.save(historyURL, snapshot: {
                     guard var finished = self.recordings.first(where: { $0.id == id }) else { throw CancellationError() }
                     finished.unfinished = false
-                    return [finished] + self.savedLibrary
+                    return [[finished] + self.savedLibrary, self.deletedRecordings]
                 }, finalizing: true, current: { self.activeRecordingID == id })
                 if let index = recordings.firstIndex(where: { $0.id == id }) {
                     recordings[index].unfinished = false
@@ -482,7 +488,7 @@ final class VoiceStore: ObservableObject {
                 }
                 do {
                     try await self.libraryCommit.save(self.historyURL, snapshot: {
-                        self.savedLibrary.map { matchesSource($0) ? applyingResult(to: $0) : $0 }
+                        [self.savedLibrary.map { matchesSource($0) ? applyingResult(to: $0) : $0 }, self.deletedRecordings]
                     }, finalizing: true, current: {
                         self.refiningID == transcript.id && self.recordings.contains(where: matchesSource)
                     })
@@ -608,7 +614,7 @@ final class VoiceStore: ObservableObject {
             return
         }
         try await libraryCommit.save(historyURL, snapshot: {
-            [transcript] + self.savedLibrary
+            [[transcript] + self.savedLibrary, self.deletedRecordings]
         }, finalizing: true, current: {
             allowed() && !self.recordings.contains(where: { $0.id == transcript.id })
         })
@@ -633,7 +639,7 @@ final class VoiceStore: ObservableObject {
         }
         guard applyEdit(id, text: text, cues: cues), let item = recordings.first(where: { $0.id == id }),
               item.unfinished != true else { return Task { false } }
-        return libraryCommit.edit(historyURL, snapshot: { self.savedLibrary }, current: {
+        return libraryCommit.edit(historyURL, snapshot: { [self.savedLibrary, self.deletedRecordings] }, current: {
             self.recordings.contains { $0.id == id && $0.text == text && $0.cues == item.cues && $0.unfinished != true }
         }, committed: {
             if let latest = self.recordings.first(where: { $0.id == id }) { self.cloudSync.committed(latest) }
@@ -737,7 +743,7 @@ final class VoiceStore: ObservableObject {
         recordings.append(contentsOf: restored)
         recordings.sort { $0.date > $1.date }
         let trash = deletedRecordings.filter { !ids.contains($0.id) }
-        guard persist(sync: false), writeTrash(trash) else {
+        guard writeTrash(trash) else {
             recordings = previous
             return
         }
@@ -805,7 +811,8 @@ final class VoiceStore: ObservableObject {
     private func writeTrash(_ trash: [Transcript]) -> Bool {
         do {
             try libraryCommit.requireWritable()
-            try JSONEncoder().encode(trash).write(to: trashURL, options: .atomic)
+            let removed = Set(trash.map(\.id))
+            try libraryCommit.write(historyURL, [savedLibrary.filter { !removed.contains($0.id) }, trash])
             return true
         }
         catch { self.error = "Couldn't save deleted recording recovery: " + error.localizedDescription; return false }
@@ -859,6 +866,12 @@ final class VoiceStore: ObservableObject {
             return true
         } catch { cloudSync.resumeAfterReset(); uploads.resumeCloudAfterReset(); self.error = "Reset couldn't finish: " + error.localizedDescription; return false }
     }
+    #if DEBUG
+    func persistedRecordingsForQA() throws -> [Transcript] {
+        try IndexedArchive<Transcript>().open(historyURL) { throw CocoaError(.fileReadNoSuchFile) }[0]
+    }
+    #endif
+
     private var savedLibrary: [Transcript] {
         recordings.filter { item in
             guard item.id != activeRecordingID else { return false }
@@ -872,7 +885,7 @@ final class VoiceStore: ObservableObject {
             try libraryCommit.requireWritable()
             libraryCommit.invalidate()
             let library = savedLibrary
-            try JSONEncoder().encode(library).write(to: historyURL, options: .atomic)
+            try libraryCommit.write(historyURL, [library, deletedRecordings])
             if sync { cloudSync.update(recordings: library, deleted: deletedRecordings) }
             return true
         }

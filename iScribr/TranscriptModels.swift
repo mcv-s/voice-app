@@ -1,6 +1,6 @@
 import Foundation
 
-struct Transcript: Identifiable, Codable, Sendable {
+struct Transcript: Identifiable, Codable, Equatable, Sendable {
     var id = UUID()
     var date = Date()
     var text: String

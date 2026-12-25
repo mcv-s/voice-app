@@ -178,8 +178,7 @@ extension VoiceStore {
                     }
                     try await Task.sleep(nanoseconds: 250_000_000)
                 }
-                let library = VoiceStore.directory.appendingPathComponent("transcripts.json")
-                let saved = (try? JSONDecoder().decode([Transcript].self, from: Data(contentsOf: library))) ?? []
+                let saved = try persistedRecordingsForQA()
                 let activePassed = checkpointReady && !saved.contains { $0.id == id }
                 report["active_checkpoint"] = activePassed
                 report["recording_id"] = id.uuidString

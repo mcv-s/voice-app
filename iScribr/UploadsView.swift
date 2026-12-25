@@ -22,7 +22,13 @@ struct UploadsView: View {
     @State private var targeted = false
     @State private var search = ""
     @FocusState private var searchFocused: Bool
-    private var visibleJobs: [UploadJob] { queue.jobs.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) || $0.status.label.localizedCaseInsensitiveContains(search) } }
+    private var visibleJobs: [UploadJob] {
+        let hits = queue.matching(search)
+        return queue.jobs.filter {
+            search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) ||
+            $0.status.label.localizedCaseInsensitiveContains(search) || hits?.contains($0.id) == true
+        }
+    }
     private var model: CaptionModel { CaptionModel(rawValue: modelID) ?? UploadPreferences.defaultModel }
     private var readyExports: [ExportSource] {
         queue.jobs.filter { selected.contains($0.id) && $0.status != .transcribing }.map { job in

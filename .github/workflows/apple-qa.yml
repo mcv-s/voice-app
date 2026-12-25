@@ -55,6 +55,8 @@ jobs:
         with:
           persist-credentials: false
       - run: bash scripts/test-adaptive.sh
+      - run: bash scripts/test-store.sh
+        if: ${{ !cancelled() }}
       - run: bash scripts/test-exports.sh
         if: ${{ !cancelled() }}
       - run: bash scripts/test-icloud-sync.sh

@@ -20,9 +20,10 @@ struct MacLibraryView: View {
     @State private var targeted = false
     @State private var photos: [PhotosPickerItem] = []
     private var visible: [MacUpload] {
-        store.uploads.filter { item in
+        let hits = store.matching(search)
+        return store.uploads.filter { item in
             let matches = filter == .queue ? [.queued, .transcribing].contains(item.job.status) : filter == .complete ? item.job.status == .complete : true
-            return matches && (search.isEmpty || item.job.name.localizedCaseInsensitiveContains(search) || item.job.transcript?.text.localizedCaseInsensitiveContains(search) == true)
+            return matches && (search.isEmpty || item.job.name.localizedCaseInsensitiveContains(search) || (hits?.contains(item.id) ?? (item.job.transcript?.text.localizedCaseInsensitiveContains(search) == true)))
         }.sorted { $0.job.date > $1.job.date }
     }
     var body: some View {

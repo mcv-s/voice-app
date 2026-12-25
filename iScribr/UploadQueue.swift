@@ -38,7 +38,8 @@ final class UploadQueue: ObservableObject {
     private lazy var cloud = UploadCloudSync(directory: Self.directory)
     nonisolated static var directory: URL { VoiceStore.directory.appendingPathComponent("Uploads", isDirectory: true) }
     let preview = TranscriptionPreview()
-    private let completionCommit = ArchiveCommit()
+    private let completionCommit = IndexedArchive<UploadJob>()
+    func matching(_ query: String) -> Set<UUID>? { completionCommit.search(query) }
     private var manifest: URL { Self.directory.appendingPathComponent("queue.json") }
     var activeModel: CaptionModel? { jobs.first { $0.status == .transcribing }?.model }
 
@@ -47,13 +48,20 @@ final class UploadQueue: ObservableObject {
         do {
             try FileManager.default.createDirectory(at: Self.directory, withIntermediateDirectories: true)
             try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: Self.directory.path)
-            if FileManager.default.fileExists(atPath: manifest.path) {
+            let groups = try completionCommit.open(manifest) {
+                guard FileManager.default.fileExists(atPath: manifest.path) else { return [[]] }
                 let data = try Data(contentsOf: manifest)
                 if let archive = try? JSONDecoder().decode(UploadQueueArchive.self, from: data) {
-                    jobs = archive.jobs; deletedBatches = archive.deletedBatches; canUndoDelete = !deletedBatches.isEmpty
-                    dateLegacyDeletedUploads()
-                    if applyClearedUploads() { persist(notifyCloud: false) }
-                } else { jobs = try JSONDecoder().decode([UploadJob].self, from: data) }
+                    return [archive.jobs] + archive.deletedBatches
+                }
+                return [try JSONDecoder().decode([UploadJob].self, from: data)]
+            }
+            jobs = groups[0]
+            deletedBatches = Array(groups.dropFirst())
+            canUndoDelete = !deletedBatches.isEmpty
+            if !jobs.isEmpty || canUndoDelete {
+                dateLegacyDeletedUploads()
+                if applyClearedUploads() { persist(notifyCloud: false) }
                 for index in jobs.indices {
                     if jobs[index].status == .complete { removeWorkFiles(jobs[index].id) }
                     if jobs[index].status == .transcribing { jobs[index].status = .queued }
@@ -124,7 +132,7 @@ final class UploadQueue: ObservableObject {
         completionCommit.invalidate()
         do { try completionCommit.requireWritable()
             try FileManager.default.createDirectory(at: Self.directory, withIntermediateDirectories: true)
-            try JSONEncoder().encode(UploadQueueArchive(jobs: jobs, deletedBatches: deletedBatches)).write(to: manifest, options: .atomic)
+            try completionCommit.write(manifest, [jobs] + deletedBatches)
             if notifyCloud { cloud.update(jobs, deleted: deletedBatches.flatMap { $0 }, restoring: restoring) }
             return true
         }
@@ -424,7 +432,7 @@ final class UploadQueue: ObservableObject {
                 self.jobs[starting].message = "Preparing audio…"
                 do {
                     try await self.completionCommit.save(self.manifest, snapshot: {
-                        UploadQueueArchive(jobs: self.jobs, deletedBatches: self.deletedBatches)
+                        [self.jobs] + self.deletedBatches
                     }, current: {
                         token == self.generation && self.job(next.id)?.status == .transcribing
                     })
@@ -484,7 +492,7 @@ final class UploadQueue: ObservableObject {
                             var entries = self.jobs
                             guard let index = entries.firstIndex(where: { $0.id == next.id }) else { throw CancellationError() }
                             entries[index] = finished
-                            return UploadQueueArchive(jobs: entries, deletedBatches: self.deletedBatches)
+                            return [entries] + self.deletedBatches
                         }, finalizing: true, current: {
                             token == self.generation && self.job(next.id)?.status == .transcribing
                         })
@@ -542,7 +550,7 @@ final class UploadQueue: ObservableObject {
         jobs[index].transcript?.text = text
         jobs[index].transcript?.cues = validated.isEmpty ? nil : validated
         let write = completionCommit.edit(manifest, snapshot: {
-            UploadQueueArchive(jobs: self.jobs, deletedBatches: self.deletedBatches)
+            [self.jobs] + self.deletedBatches
         }, current: {
             guard let job = self.job(id), job.status == .complete else { return false }
             return job.transcript?.text == text && (job.transcript?.cues ?? []) == validated
