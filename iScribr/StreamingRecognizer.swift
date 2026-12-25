@@ -40,7 +40,8 @@ actor StreamingRecognizer {
         let ctc = model.spec?.family == "nemoCTC"
         let roles = ctc ? ["model", "tokens"] : ["encoder", "decoder", "joiner", "tokens"]
         let paths = try roles.map { try ModelCatalog.file(model, role: $0).path }
-        let strings = (paths + ["cpu", "greedy_search"]).map { strdup($0)! }
+        let plan = RuntimeSelection.local(.sherpa, work: .live)
+        let strings = (paths + [plan.provider, "greedy_search"]).map { strdup($0)! }
         defer { strings.forEach { free($0) } }
         var config = SherpaOnnxOnlineRecognizerConfig()
         config.feat_config.sample_rate = 16000
@@ -55,7 +56,7 @@ actor StreamingRecognizer {
             config.model_config.tokens = UnsafePointer(strings[3])
         }
         config.model_config.provider = UnsafePointer(strings[paths.count])
-        config.model_config.num_threads = 2
+        config.model_config.num_threads = plan.threads
         config.decoding_method = UnsafePointer(strings[paths.count + 1])
         config.max_active_paths = 4
         config.enable_endpoint = 1
@@ -63,11 +64,13 @@ actor StreamingRecognizer {
         config.rule2_min_trailing_silence = 0.8
         config.rule3_min_utterance_length = 30
         recognizer = SherpaOnnxCreateOnlineRecognizer(&config)
+        if recognizer == nil && plan.device == .coreMLProvider { throw RetryOnCPU() }
         guard recognizer != nil else { throw CaptionError.message("Couldn't load the streaming caption model.") }
     }
 
     func accept(_ samples: [Float], final: Bool = false, incremental: Bool = false) throws -> CaptionResult {
         guard let recognizer, let stream, !finished else { throw CaptionError.message("No active caption stream.") }
+        try RuntimeSelection.checkPermit()
         let start = Date()
         acceptedFrames += samples.count
         if !samples.isEmpty {

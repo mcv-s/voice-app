@@ -26,7 +26,7 @@ enum UploadStatus: String, Codable {
         }
     }
 }
-struct UploadJob: Identifiable, Codable {
+struct UploadJob: Identifiable, Codable, Sendable {
     var id = UUID()
     var name: String
     var file: String
@@ -60,6 +60,7 @@ final class UploadCloudSync {
     private let directory: URL
     private let worker = ICloudFileWorker()
     private var entries: [UUID: CloudUploadRevision] = [:]
+    private let indexWriter = ArchiveCommit()
     private var timer: Timer?
     private var task: Task<Void, Never>?
     private var pending = false
@@ -84,7 +85,7 @@ final class UploadCloudSync {
         sync()
     }
 
-    func update(_ uploads: [UploadJob], deleted: [UploadJob], restoring: Set<UUID> = []) {
+    func update(_ uploads: [UploadJob], deleted: [UploadJob], restoring: Set<UUID> = [], deferredIndex: Bool = false) {
         guard !suspended else { return }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -110,7 +111,13 @@ final class UploadCloudSync {
                     changed = true
                 }
             }
-            if changed { try save(); sync() }
+            guard changed else { return }
+            if deferredIndex && deleted.isEmpty && restoring.isEmpty {
+                indexWriter.schedule(index, snapshot: { Array(self.entries.values) }) { [weak self] error in
+                    if let error { self?.onError?("Couldn’t prepare uploads for iCloud. " + error.localizedDescription) }
+                    else { self?.sync() }
+                }
+            } else { try save(); sync() }
         } catch { onError?("Couldn’t prepare uploads for iCloud: " + error.localizedDescription) }
     }
 
@@ -135,6 +142,7 @@ final class UploadCloudSync {
 
     func suspendForReset() async {
         suspended = true
+        indexWriter.cancelPending()
         pending = false
         await task?.value
         entries.removeAll()
@@ -146,6 +154,7 @@ final class UploadCloudSync {
     }
 
     private func save() throws {
+        indexWriter.cancelPending()
         try JSONEncoder().encode(Array(entries.values)).write(to: index, options: .atomic)
     }
 

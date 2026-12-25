@@ -113,17 +113,27 @@ actor SenseVoiceNeuralCache {
     private(set) var ready: SenseVoiceNeuralRecognizer?
     private var preparing = false
     private var previousAttemptFailed = false
+    private var generation = UUID()
+
+    func evict() {
+        generation = UUID()
+        preparing = false
+        ready = nil
+        previousAttemptFailed = false
+    }
 
     func prepare(directory: URL) {
         guard ready == nil, !preparing, !previousAttemptFailed else { return }
         preparing = true
+        let token = generation
         Task.detached(priority: .utility) {
             let encoder = try? SenseVoiceNeuralRecognizer(directory: directory)
-            await self.completed(encoder)
+            await self.completed(encoder, token: token)
         }
     }
 
-    private func completed(_ encoder: SenseVoiceNeuralRecognizer?) {
+    private func completed(_ encoder: SenseVoiceNeuralRecognizer?, token: UUID) {
+        guard token == generation else { return }
         preparing = false
         ready = encoder
         previousAttemptFailed = encoder == nil

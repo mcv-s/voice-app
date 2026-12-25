@@ -25,11 +25,36 @@ final class NotesAISettings: ObservableObject {
 
 }
 
-// Portable llama.cpp CPU inference. No model or transcript is sent to a server.
+// Local llama.cpp inference. No model or transcript is sent to a server.
 actor NotesAI {
-    func generate(text: String, model: CaptionModel = .notesAI) throws -> GeneratedNotes {
+    func generate(text: String, model: CaptionModel = .notesAI) async throws -> GeneratedNotes {
+        let permit = AcceleratorPermit()
+        let hardware = await HardwareMonitor.snapshot()
+        guard InferencePolicy.admits(bytes: model.spec?.bytes ?? 0, available: hardware.availableBytes) else {
+            throw CaptionError.message("Not enough available memory for local notes. The transcript is preserved.")
+        }
+        let options = InferencePolicy.candidates(.llama, work: .notes, on: hardware, mode: RuntimeSelection.mode)
+        for plan in options {
+            try Task.checkCancellation()
+            if plan.useGPU && (permit.invalid || !VoiceNotesSupportsGPU()) { continue }
+            do {
+                return try RuntimeSelection.$permit.withValue(plan.useGPU ? permit : nil) {
+                    try run(text: text, model: model, plan: plan)
+                }
+            } catch is RetryOnCPU where plan.useGPU {
+                try Task.checkCancellation()
+                // Retry on CPU after the GPU context has been released.
+            }
+        }
+        throw CaptionError.message("Couldn't prepare local notes.")
+    }
+
+    private func run(text: String, model: CaptionModel, plan: ExecutionPlan) throws -> GeneratedNotes {
         let url = try ModelCatalog.file(model, role: "model")
-        guard let context = url.path.withCString({ VoiceNotesCreate($0) }) else { throw CaptionError.message("Couldn't load the local notes model.") }
+        guard let context = url.path.withCString({ VoiceNotesCreate($0, plan.threads, plan.threads, plan.useGPU ? -1 : 0) }) else {
+            if plan.useGPU { throw RetryOnCPU() }
+            throw CaptionError.message("Couldn't load the local notes model.")
+        }
         defer { VoiceNotesDestroy(context) }
         var sections = chunks(text, words: 400)
         guard !sections.isEmpty else { throw CaptionError.message("There is no transcript to summarize.") }
@@ -63,9 +88,10 @@ actor NotesAI {
         <|im_end|>
         <|im_start|>assistant
         """
-        let output = (prompt + "\n").withCString { VoiceNotesComplete(context, $0, 600, { Task.isCancelled }) }
+        let output = (prompt + "\n").withCString { VoiceNotesComplete(context, $0, 600, { Task.isCancelled || RuntimeSelection.permit?.invalid == true }) }
         guard let output else {
             if Task.isCancelled { throw CancellationError() }
+            if RuntimeSelection.permit != nil { throw RetryOnCPU() }
             throw CaptionError.message("Local AI couldn't process this passage. Transcript kept.")
         }
         defer { VoiceNotesFreeString(output) }

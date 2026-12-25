@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import Speech
+import CryptoKit
 
 actor FileTranscriber {
     private enum LoadedModel {
@@ -12,6 +13,7 @@ actor FileTranscriber {
     private let reusesModels: Bool
     private var cached: (model: CaptionModel, engine: LoadedModel)?
     private var working = false
+    private var loadedPlan: ExecutionPlan?
 
     init(reusesModels: Bool = false) { self.reusesModels = reusesModels }
 
@@ -21,8 +23,9 @@ actor FileTranscriber {
 
     func transcribe(_ source: URL, model: CaptionModel, checkpointURL: URL? = nil, normalizedCache: URL? = nil,
                     recordedPCM: Bool = false,
-                    update: @escaping @Sendable (Double, String) async -> Void) async throws -> FileTranscription {
+                    update: @escaping @Sendable (Double, PreviewDelta) async -> Void) async throws -> FileTranscription {
         try Task.checkCancellation()
+        let began = ProcessInfo.processInfo.systemUptime
         guard !working else { throw CaptionError.message("Another file is already transcribing.") }
         working = true
         defer { working = false }
@@ -41,12 +44,27 @@ actor FileTranscriber {
             }
         }
 
+        // Original media are immutable copies in the app container. Bind new
+        // checkpoints to that copy and to the installed artifact revision.
+        let previous = try FileCheckpointStore.load(checkpointURL, model: model)
+        let attributes = try source.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        let receipt = model.spec?.receipt ?? model.rawValue
+        let modified = attributes.contentModificationDate?.timeIntervalSince1970.bitPattern ?? 0
+        let input = "\(attributes.fileSize ?? -1)|\(modified)|" + receipt
+        let revision = Data(SHA256.hash(data: Data(input.utf8))).base64EncodedString()
+        try previous?.validate(revision: revision)
         let directAudio = recordedPCM ? Self.recordingPCM(source) : nil
         let normalized = directAudio == nil
             ? normalizedCache ?? FileManager.default.temporaryDirectory.appendingPathComponent("upload-" + UUID().uuidString + ".caf")
             : source
         defer {
             if directAudio == nil, normalizedCache == nil { try? FileManager.default.removeItem(at: normalized) }
+        }
+        if directAudio == nil, normalizedCache != nil, previous == nil,
+           let changed = attributes.contentModificationDate,
+           let cached = try? normalized.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+           cached < changed {
+            try FileManager.default.removeItem(at: normalized)
         }
         if directAudio == nil, !FileManager.default.fileExists(atPath: normalized.path) {
             let staging = normalized.deletingPathExtension().appendingPathExtension("preparing.caf")
@@ -73,20 +91,70 @@ actor FileTranscriber {
         else { mediaDuration = nil }
         let duration = max(Double(audio.length) / 16000, mediaDuration.flatMap { $0.isFinite ? $0 : nil } ?? 0)
         guard audio.length > 0 else { throw CaptionError.message("This file has no playable audio.") }
-        let resume = try FileCheckpointStore.load(checkpointURL, model: model)
-            ?? FileTranscriptionCheckpoint(model: model, nextSample: 0, totalSamples: audio.length, cues: [])
+        let resume = previous ?? FileTranscriptionCheckpoint(model: model, nextSample: 0, totalSamples: audio.length, cues: [], inputRevision: revision)
         guard resume.totalSamples == audio.length else { throw CaptionError.message("The saved audio changed. Choose the model again to start a new pass.") }
-        #if os(iOS)
-        let segmented = true
-        #else
-        let segmented = false
-        #endif
+        let segmented = !ProcessInfo.processInfo.arguments.contains("--single-file-checkpoints")
         let writer = try FileCheckpointStore.Writer(checkpointURL, resume: resume, segmented: segmented)
         let progress = FileTranscriptionProgress(resume)
-        await update(min(0.98, resume.fraction), progress.text)
+        await update(min(0.98, resume.fraction), .resume(resume.cues.map(\.text)))
         try Task.checkCancellation()
         if resume.nextSample == audio.length { return progress.result(duration: duration) }
 
+        let permit = AcceleratorPermit()
+        let hardware = await HardwareMonitor.snapshot()
+        let coordinator = InferenceCoordinator.shared
+        let plan = await coordinator.select(model, on: hardware)
+        if let forced = RuntimeSelection.calibration, forced != plan { throw CancellationError() }
+        if loadedPlan != plan { releaseModel() }
+        if cached == nil, !InferencePolicy.admits(bytes: model.spec?.bytes ?? 0, available: hardware.availableBytes) {
+            throw CaptionError.message("Not enough available memory to load this transcription model. Retry after freeing memory.")
+        }
+        loadedPlan = plan
+        let started = ProcessInfo.processInfo.systemUptime
+        let warm = cached != nil
+        var retried = false
+        defer {
+            if ProcessInfo.processInfo.arguments.contains("--trace-transcription") {
+                let seconds = ProcessInfo.processInfo.systemUptime - started
+                print("File requested=\(plan.device.rawValue) threads=\(plan.threads) warm=\(warm) prepare=\(started-began) decode=\(seconds) audio=\(duration) thermal=\(ProcessInfo.processInfo.thermalState.rawValue) cpuRetry=\(retried)")
+            }
+        }
+        do {
+            return try await RuntimeSelection.$plan.withValue(plan) {
+                try await RuntimeSelection.$permit.withValue(permit) {
+                    try await self.decode(audio, normalized: normalized, duration: duration, model: model,
+                                          progress: progress, writer: writer, update: update)
+                }
+            }
+        } catch is RetryOnCPU {
+            try Task.checkCancellation()
+            releaseModel()
+            retried = true
+            guard RuntimeSelection.calibration == nil else { throw RetryOnCPU() }
+            let current = await HardwareMonitor.snapshot()
+            if !permit.invalid, current.active, !current.constrained { await coordinator.reject(model, on: hardware) }
+            // Reopen the last committed boundary. The UI replaces, rather than
+            // appends to, its previous preview when a session restarts.
+            let saved = try FileCheckpointStore.load(checkpointURL, model: model) ?? resume
+            await update(min(0.98, saved.fraction), .resume(saved.cues.map(\.text)))
+            loadedPlan = plan.cpuFallback
+            return try await RuntimeSelection.$plan.withValue(plan.cpuFallback) {
+                try await self.decode(audio, normalized: normalized, duration: duration, model: model,
+                                      progress: FileTranscriptionProgress(saved), writer: writer, update: update)
+            }
+        }
+    }
+
+    private func decode(_ audio: AVAudioFile, normalized: URL, duration: Double, model: CaptionModel,
+                        progress: FileTranscriptionProgress, writer: FileCheckpointStore.Writer,
+                        update: @escaping @Sendable (Double, PreviewDelta) async -> Void) async throws -> FileTranscription {
+        try Task.checkCancellation()
+        try RuntimeSelection.checkPermit()
+        #if DEBUG
+        if RuntimeSelection.plan?.useGPU == true, ProcessInfo.processInfo.arguments.contains("--fail-accelerator") {
+            throw RetryOnCPU()
+        }
+        #endif
         if model.spec?.family == "crispasr" {
             return try await transcribeGGUF(audio, duration: duration, model: model, progress: progress, writer: writer, update: update)
         }
@@ -111,7 +179,7 @@ actor FileTranscriber {
 
     private func transcribeGGUF(_ audio: AVAudioFile, duration: Double, model: CaptionModel,
                                 progress: FileTranscriptionProgress, writer: FileCheckpointStore.Writer,
-                                update: @Sendable (Double, String) async -> Void) async throws -> FileTranscription {
+                                update: @Sendable (Double, PreviewDelta) async -> Void) async throws -> FileTranscription {
         let recognizer = try GGUFSpeechRecognizer(modelURL: ModelCatalog.file(model, role: "model"))
         let context: Int64 = 8000
         let buffer = try Self.buffer(for: audio, capacity: 16000)
@@ -163,14 +231,14 @@ actor FileTranscriber {
             }
             try Task.checkCancellation()
             try progress.commit(cues, through: end, writer: writer)
-            await update(min(0.98, progress.state.fraction), progress.text)
+            await update(min(0.98, progress.state.fraction), .commit(cues.map(\.text)))
         }
         return progress.result(duration: duration)
     }
 
     private func transcribeStreaming(_ audio: AVAudioFile, duration: Double, model: CaptionModel,
                                      progress: FileTranscriptionProgress, writer: FileCheckpointStore.Writer,
-                                     update: @Sendable (Double, String) async -> Void) async throws -> FileTranscription {
+                                     update: @Sendable (Double, PreviewDelta) async -> Void) async throws -> FileTranscription {
         // These Sherpa engines already support a fresh stream on the same weights.
         // Leave Apple requests, Core ML streaming state and Moonshine speaker state job-local.
         let keepLoaded = reusesModels && model != .apple && model != .parakeetEOU && model.spec?.family != "moonshine"
@@ -185,11 +253,13 @@ actor FileTranscriber {
             else { try await engine.start(model: model, at: start) }
             let buffer = try Self.buffer(for: audio, capacity: 16000)
             let clock = ContinuousClock()
+            var sentText = !progress.text.isEmpty
             var lastReport = clock.now
             var progress = progress
             audio.framePosition = progress.state.nextSample
             while audio.framePosition < audio.length {
                 try Task.checkCancellation()
+                try RuntimeSelection.checkPermit()
                 let end = min(audio.length, audio.framePosition + 16000 * 10)
                 var previousPartial = ""
                 while audio.framePosition < end {
@@ -198,15 +268,12 @@ actor FileTranscriber {
                     let result = try await engine.accept(samples)
                     // Bound the rate of full transcript snapshots and MainActor hops.
                     let now = clock.now
-                    if (result.text != previousPartial && lastReport.duration(to: now) >= .milliseconds(150))
+                    if (!sentText && !result.text.isEmpty) || (result.text != previousPartial && lastReport.duration(to: now) >= .milliseconds(100))
                         || lastReport.duration(to: now) >= .seconds(1) {
                         lastReport = now
                         previousPartial = result.text
-                        let text: String
-                        if progress.text.isEmpty { text = result.text }
-                        else if result.text.isEmpty { text = progress.text }
-                        else { text = progress.text + "\n" + result.text }
-                        await update(min(0.98, Double(audio.framePosition) / Double(audio.length)), text)
+                        if !result.text.isEmpty { sentText = true }
+                        await update(min(0.98, Double(audio.framePosition) / Double(audio.length)), .draft(result.text))
                     }
                 }
                 try Task.checkCancellation()
@@ -218,7 +285,7 @@ actor FileTranscriber {
                 }
                 try progress.commit(cues, through: audio.framePosition, writer: writer)
                 lastReport = clock.now
-                await update(min(0.98, progress.state.fraction), progress.text)
+                await update(min(0.98, progress.state.fraction), .commit(cues.map(\.text)))
                 if audio.framePosition < audio.length {
                     try Task.checkCancellation()
                     try await engine.beginFileWindow(at: Double(audio.framePosition) / 16000)
@@ -235,7 +302,7 @@ actor FileTranscriber {
 
     private func transcribeOffline(_ audio: AVAudioFile, duration: Double, model: CaptionModel,
                                    progress: FileTranscriptionProgress, writer: FileCheckpointStore.Writer,
-                                   update: @Sendable (Double, String) async -> Void) async throws -> FileTranscription {
+                                   update: @Sendable (Double, PreviewDelta) async -> Void) async throws -> FileTranscription {
         let decoder: OfflineRecognizer
         if case .offline(let loaded)? = cached?.engine {
             decoder = loaded
@@ -249,6 +316,7 @@ actor FileTranscriber {
         audio.framePosition = progress.state.nextSample
         while audio.framePosition < audio.length {
             try Task.checkCancellation()
+            try RuntimeSelection.checkPermit()
             let start = Double(audio.framePosition) / 16000
             let count = min(16000 * 15, audio.length - audio.framePosition)
             let samples = try Self.read(audio, into: buffer, count: count)
@@ -266,7 +334,7 @@ actor FileTranscriber {
             }
             try Task.checkCancellation()
             try progress.commit(cues, through: audio.framePosition, writer: writer)
-            await update(min(0.98, progress.state.fraction), progress.text)
+            await update(min(0.98, progress.state.fraction), .commit(cues.map(\.text)))
         }
         return progress.result(duration: duration)
     }
@@ -309,6 +377,14 @@ actor FileTranscriber {
         do { tracks = try await asset.loadTracks(withMediaType: .audio) }
         catch { if Task.isCancelled { throw CancellationError() }; throw CaptionError.message("This file can't be opened as audio or video. Choose a supported media file or a direct download link.") }
         guard let track = tracks.first else { throw CaptionError.message("This file has no readable audio track. Choose an audio or video file supported by this device.") }
+        // The original has already been copied. Allow room for the 16 kHz
+        // float cache plus checkpoints and a replacement queue archive.
+        let volume = destination.deletingLastPathComponent()
+        if let seconds = try? await asset.load(.duration).seconds, seconds.isFinite, seconds > 0,
+           let free = try? volume.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage,
+           Double(free) < seconds * 64_000 + 16_000_000 {
+            throw CaptionError.message("Not enough space to prepare this audio. Free space and retry. The original is safe.")
+        }
         let reader = try AVAssetReader(asset: asset)
         let settings: [String: Any] = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16000, AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true, AVLinearPCMIsNonInterleaved: false]
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)

@@ -4,7 +4,7 @@ import SwiftUI
 struct MacTranscriptText: View {
     let transcript: Transcript
     @ObservedObject var playback: MediaPlayback
-    let save: (String, [TranscriptCue]) -> Void
+    let save: (String, [TranscriptCue]) -> Bool
     @AppStorage("macTranscriptSize") private var size = 17.0
     @AppStorage("macTranscriptFont") private var family = "system"
     @State private var revision = 0
@@ -23,7 +23,7 @@ private struct MacExpandingTextView: NSViewRepresentable {
     let family: String
     let revision: Int
     let changed: () -> Void
-    let save: (String, [TranscriptCue]) -> Void
+    let save: (String, [TranscriptCue]) -> Bool
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSTextView {
         let storage = NSTextStorage(), layout = NSLayoutManager(), container = NSTextContainer(size: NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
@@ -210,7 +210,7 @@ private struct MacExpandingTextView: NSViewRepresentable {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
         }
         func textDidEndEditing(_ notification: Notification) { flush() }
-        func flush() { pending?.cancel(); pending = nil; guard dirty else { return }; dirty = false; source.save(document.text, document.cues) }
+        func flush() { pending?.cancel(); pending = nil; guard dirty else { return }; dirty = !source.save(document.text, document.cues) }
         func detach() {
             flush()
             stopFollowing()

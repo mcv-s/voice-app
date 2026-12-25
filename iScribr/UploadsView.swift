@@ -282,7 +282,7 @@ struct UploadDetailView: View {
                         }.scrollDismissesKeyboard(.interactively)
                     }
                 } else if job.status.canPauseOrResume {
-                    UploadProcessingPage(library: store.models, job: job, paused: queue.paused, backgroundStatus: queue.backgroundStatus)
+                    UploadProcessingPage(preview: queue.preview, library: store.models, job: job, paused: queue.paused, backgroundStatus: queue.backgroundStatus)
                         .safeAreaInset(edge: .bottom) {
                             Button(job.status == .paused ? "Resume transcription" : "Pause transcription") { Task { await queue.toggleTranscriptionPause(id) } }.buttonStyle(.bordered).padding()
                         }
@@ -376,6 +376,7 @@ private struct UploadStartPage: View {
 
 
 private struct UploadProcessingPage: View {
+    let preview: TranscriptionPreview
     @ObservedObject var library: ModelLibrary
     let job: UploadJob
     let paused: Bool
@@ -388,7 +389,7 @@ private struct UploadProcessingPage: View {
                 ModelDownloadState(library: library, model: job.model)
             }.padding(22).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         } else {
-            TranscriptionProgressView(job: job, paused: paused, backgroundStatus: backgroundStatus)
+            TranscriptionProgressView(preview: preview, job: job, paused: paused, backgroundStatus: backgroundStatus)
         }
     }
 }

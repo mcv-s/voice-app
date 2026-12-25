@@ -6,7 +6,8 @@ extern "C" {
 #endif
 typedef struct VoiceNotesModel VoiceNotesModel;
 typedef bool (*VoiceNotesCancelled)(void);
-VoiceNotesModel *VoiceNotesCreate(const char *path);
+bool VoiceNotesSupportsGPU(void);
+VoiceNotesModel *VoiceNotesCreate(const char *path, int threads, int batchThreads, int gpuLayers);
 void VoiceNotesDestroy(VoiceNotesModel *model);
 char *VoiceNotesComplete(VoiceNotesModel *model, const char *prompt, int max_tokens, VoiceNotesCancelled cancelled);
 void VoiceNotesFreeString(char *text);

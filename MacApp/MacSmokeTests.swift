@@ -75,6 +75,28 @@ extension MacStore {
         guard ProcessInfo.processInfo.arguments.contains("--mac-smoke-test"), Bundle.main.bundleIdentifier == "com.iscribr.macqa" else { return }
         var report: [String: Any] = [:]
         let root = AppStoragePaths.directory
+        if ProcessInfo.processInfo.arguments.contains("--moonshine-parity"),
+           ProcessInfo.processInfo.environment["ISCRIBR_QA_DIRECTORY"] != nil {
+            do {
+                let fixture = root.appendingPathComponent("streaming-fixture.wav")
+                let worker = FileTranscriber(reusesModels: true)
+                var outputs: [[TranscriptCue]] = []
+                for _ in 0..<2 {
+                    for model in [CaptionModel.moonshineTiny, .moonshineSmall, .moonshineMedium] {
+                        for current in [model, .fastConformer] {
+                            let pass = try await worker.transcribe(fixture, model: current) { _, _ in }
+                            guard !pass.text.isEmpty, !pass.cues.isEmpty else { throw CaptionError.message("No speech in fixture") }
+                            outputs.append(pass.cues)
+                        }
+                    }
+                }
+                let data = try JSONEncoder().encode(outputs)
+                try data.write(to: root.appendingPathComponent("parity.json"), options: .atomic)
+            } catch {
+                try? error.localizedDescription.write(to: root.appendingPathComponent("failed.txt"), atomically: true, encoding: .utf8)
+            }
+            return
+        }
         do {
             let fixture = root.appendingPathComponent("streaming-fixture.wav")
             for model in [CaptionModel.whisperTiny, .fastConformer, .moonshineTiny] {

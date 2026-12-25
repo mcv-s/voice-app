@@ -645,20 +645,22 @@ final class ModelLibrary: ObservableObject {
     }
 
     func prepareNeuralEngine(for model: CaptionModel) {
-        guard model.spec?.neuralEngineFiles != nil, SpeechCompute.hasNeuralEngine, ModelCatalog.installed(model) else { return }
+        guard model.spec?.neuralEngineFiles != nil, HardwareMonitor.neural, ModelCatalog.installed(model) else { return }
         Task {
             await NeuralEngineDownloads.shared.prepare(model)
-            if model == .senseVoice, ModelCatalog.neuralEngineInstalled(model), await SpeechCompute.prefersNeuralEngine() {
+            if model == .senseVoice, ModelCatalog.neuralEngineInstalled(model), await RuntimeSelection.coreML(.file) == .cpuAndNeuralEngine {
                 await SenseVoiceNeuralCache.shared.prepare(directory: ModelCatalog.neuralEngineDirectory(model))
             }
         }
     }
 
     func remove(_ model: CaptionModel) {
+        InferenceCalibration.shared.cancel()
         guard model.spec != nil, downloading != model else { return }
         let title = model.title
         do {
             try FileManager.default.removeItem(at: ModelCatalog.directory(model))
+            if model.spec?.neuralEngineFiles != nil { Task { await SenseVoiceNeuralCache.shared.evict() } }
             if model.isLinked, UserDefaults.standard.string(forKey: "uploadModel") == model.id {
                 UserDefaults.standard.removeObject(forKey: "uploadModel")
             }

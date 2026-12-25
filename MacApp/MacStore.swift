@@ -3,19 +3,19 @@ import AVFoundation
 import Combine
 import UniformTypeIdentifiers
 
-struct WatchOrigin: Codable {
+struct WatchOrigin: Codable, Sendable {
     var folderID: UUID
     var filename: String
     var fingerprint: String
 }
-struct MacUpload: Identifiable, Codable {
+struct MacUpload: Identifiable, Codable, Sendable {
     var job: UploadJob
     var watch: WatchOrigin?
     var exported: [String] = []
     var exportIssue: String?
     var id: UUID { job.id }
 }
-private struct MacQueueArchive: Codable {
+private struct MacQueueArchive: Codable, Sendable {
     var uploads: [MacUpload]
     var deleted: [[MacUpload]]
 }
@@ -36,11 +36,13 @@ final class MacStore: ObservableObject {
     lazy var watcher = WatchFolderService(store: self)
     private var task: Task<Void, Never>?
     private var generation = UUID()
-    private let worker = FileTranscriber()
+    // The warm worker is scoped to one queue run, never the lifetime of the app.
     private lazy var cloud = UploadCloudSync(directory: Self.directory)
     private var mutations = 0
     private var activity: NSObjectProtocol?
     nonisolated static let directory = AppStoragePaths.directory.appendingPathComponent("Uploads", isDirectory: true)
+    let preview = TranscriptionPreview()
+    private let completionCommit = ArchiveCommit()
     private var manifest: URL { Self.directory.appendingPathComponent("mac-queue.json") }
     var active: MacUpload? { uploads.first { $0.job.status == .transcribing } }
     var pendingCount: Int { uploads.filter { $0.job.status == .queued || $0.job.status == .transcribing }.count }
@@ -62,7 +64,15 @@ final class MacStore: ObservableObject {
                     } else if let jobs = try? JSONDecoder().decode([UploadJob].self, from: data) { uploads = jobs.map { MacUpload(job: $0) } }
                 }
             }
-            for index in uploads.indices where uploads[index].job.status == .transcribing { uploads[index].job.status = .queued }
+            for index in uploads.indices {
+                let job = uploads[index].job
+                if job.status == .complete { removeWork(job.id) }
+                if job.status == .transcribing { uploads[index].job.status = .queued }
+                if uploads[index].job.status == .queued,
+                   let saved = try? FileCheckpointStore.position(checkpoint(job.id), model: job.model) {
+                    uploads[index].job.progress = saved.fraction
+                }
+            }
             for item in deleted.flatMap({ $0 }) where !uploads.contains(where: { $0.id == item.id }) { removeWork(item.id) }
         } catch { issue = "Couldn't restore the library: " + error.localizedDescription }
     }
@@ -122,15 +132,19 @@ final class MacStore: ObservableObject {
         for url in [checkpoint(id), audio, audio.deletingPathExtension().appendingPathExtension("preparing.caf"), audio.deletingPathExtension().appendingPathExtension("chunk.caf")] { try? FileManager.default.removeItem(at: url) }
     }
     @discardableResult func persist(notifyCloud: Bool = true, restoring: Set<UUID> = []) -> Bool {
+        completionCommit.invalidate()
         do { try JSONEncoder().encode(MacQueueArchive(uploads: uploads, deleted: deleted)).write(to: manifest, options: .atomic)
             if notifyCloud { cloud.update(uploads.map(\.job), deleted: deleted.flatMap { $0 }.map(\.job), restoring: restoring) }
             return true
         }
         catch { issue = "Couldn't save the library: " + error.localizedDescription; return false }
     }
-    private func change(_ id: UUID, _ update: (inout MacUpload) -> Void) {
-        guard let index = uploads.firstIndex(where: { $0.id == id }) else { return }
-        update(&uploads[index]); persist()
+    @discardableResult private func change(_ id: UUID, _ update: (inout MacUpload) -> Void) -> Bool {
+        guard let index = uploads.firstIndex(where: { $0.id == id }) else { return false }
+        update(&uploads[index])
+        guard persist(notifyCloud: false) else { return false }
+        cloud.update([uploads[index].job], deleted: [])
+        return true
     }
     func openFiles(queue: Bool = false) {
         let panel = NSOpenPanel()
@@ -181,7 +195,9 @@ final class MacStore: ObservableObject {
     func setModel(_ model: CaptionModel, for id: UUID) {
         guard item(id)?.job.status != .transcribing else { return }
         UserDefaults.standard.set(model.rawValue, forKey: "uploadModel")
-        removeWork(id); change(id) { $0.job.model = model; $0.job.progress = 0; $0.job.message = nil }
+        if item(id)?.job.model != model {
+            removeWork(id); change(id) { $0.job.model = model; $0.job.progress = 0; $0.job.message = nil }
+        }
         models.prepareNeuralEngine(for: model)
     }
     func enqueue(_ ids: Set<UUID>) {
@@ -232,28 +248,85 @@ final class MacStore: ObservableObject {
                 if let activity = self.activity { ProcessInfo.processInfo.endActivity(activity); self.activity = nil }
                 if !Task.isCancelled { self.resume() }
             }
+            let worker = FileTranscriber(reusesModels: true)
             while !Task.isCancelled, !self.paused, self.generation == token,
                   let next = self.uploads.first(where: { $0.job.status == .queued }) {
-                self.change(next.id) { $0.job.status = .transcribing; $0.job.message = "Preparing audio…" }
+                await InferenceCalibration.shared.drain()
+                guard !Task.isCancelled, token == self.generation, self.item(next.id)?.job.status == .queued else { break }
+                self.preview.reset()
+                defer { self.preview.reset() }
+                guard let starting = self.uploads.firstIndex(where: { $0.id == next.id }) else { break }
+                self.uploads[starting].job.status = .transcribing
+                self.uploads[starting].job.message = "Preparing audio…"
+                do {
+                    try await self.completionCommit.save(self.manifest, snapshot: {
+                        MacQueueArchive(uploads: self.uploads, deleted: self.deleted)
+                    }, current: {
+                        token == self.generation && self.item(next.id)?.job.status == .transcribing
+                    })
+                } catch is CancellationError {
+                    if token == self.generation, self.item(next.id)?.job.status == .transcribing {
+                        self.change(next.id) { $0.job.status = .queued }
+                    }
+                    break
+                } catch {
+                    guard token == self.generation else { break }
+                    self.issue = "Couldn’t save the queue. " + error.localizedDescription
+                    if let index = self.uploads.firstIndex(where: { $0.id == next.id }) {
+                        self.uploads[index].job.status = .failed
+                        self.uploads[index].job.message = "Couldn’t save the queue. Free space and retry."
+                    }
+                    break
+                }
                 do {
                     guard next.job.model.canTranscribeFiles else { throw CaptionError.message("Choose a transcription model.") }
                     if !ModelCatalog.installed(next.job.model) {
-                        self.change(next.id) { $0.job.message = "Downloading " + next.job.model.title + "…" }
+                        if let index = self.uploads.firstIndex(where: { $0.id == next.id }) {
+                            self.uploads[index].job.message = "Downloading " + next.job.model.title + "…"
+                        }
                         await self.models.install(next.job.model)
                         try Task.checkCancellation()
                         guard ModelCatalog.installed(next.job.model) else { throw CaptionError.message(self.models.issue ?? "Model download didn't finish.") }
                     }
-                    let result = try await self.worker.transcribe(self.source(next), model: next.job.model, checkpointURL: self.checkpoint(next.id), normalizedCache: self.audioCache(next.id)) { [weak self] progress, text in
+                    let result = try await worker.transcribe(self.source(next), model: next.job.model, checkpointURL: self.checkpoint(next.id), normalizedCache: self.audioCache(next.id)) { [weak self] progress, text in
                         await self?.report(next.id, token: token, progress: progress, text: text)
                     }
                     try Task.checkCancellation()
-                    guard token == self.generation, self.item(next.id) != nil else { break }
-                    self.change(next.id) {
-                        $0.job.status = .complete; $0.job.progress = 1; $0.job.message = nil; $0.job.duration = result.duration
-                        $0.job.transcript = Transcript(id: next.id, text: result.text, originalText: next.job.transcript?.text, generatedTitle: URL(fileURLWithPath: next.job.name).deletingPathExtension().lastPathComponent, cues: result.cues, duration: result.duration)
+                    guard token == self.generation, var finished = self.item(next.id) else { break }
+                    finished.job.status = .complete
+                    finished.job.progress = 1
+                    finished.job.message = nil
+                    finished.job.duration = result.duration
+                    finished.job.downloadSharedModel = nil
+                    finished.job.transcript = Transcript(id: next.id, text: result.text,
+                        originalText: next.job.transcript?.text,
+                        generatedTitle: URL(fileURLWithPath: next.job.name).deletingPathExtension().lastPathComponent,
+                        cues: result.cues, duration: result.duration)
+                    do {
+                        try await self.completionCommit.save(self.manifest, snapshot: {
+                            var entries = self.uploads
+                            guard let index = entries.firstIndex(where: { $0.id == next.id }) else { throw CancellationError() }
+                            entries[index] = finished
+                            return MacQueueArchive(uploads: entries, deleted: self.deleted)
+                        }, finalizing: true, current: {
+                            token == self.generation && self.item(next.id)?.job.status == .transcribing
+                        })
+                    } catch is CancellationError { throw CancellationError() }
+                    catch {
+                        guard token == self.generation, let index = self.uploads.firstIndex(where: { $0.id == next.id }) else { break }
+                        // Retry reads the fully committed checkpoint, without running inference again.
+                        let message = "Couldn't save the transcript. Free space and retry. " + error.localizedDescription
+                        self.uploads[index].job.status = .failed
+                        self.uploads[index].job.message = message
+                        self.issue = message
+                        break
                     }
+                    guard token == self.generation, let index = self.uploads.firstIndex(where: { $0.id == next.id }) else { break }
+                    self.uploads[index] = finished
+                    self.cloud.update([finished.job], deleted: [], deferredIndex: true)
                     self.removeWork(next.id)
                     if next.watch != nil { await self.exportWatched(next.id) }
+                    if !Task.isCancelled { InferenceCalibration.shared.schedule(next.job.model) }
                 } catch is CancellationError {
                     if token == self.generation { self.change(next.id) { $0.job.status = .queued; $0.job.message = "Progress saved" } }
                     break
@@ -263,11 +336,11 @@ final class MacStore: ObservableObject {
             }
         }
     }
-    private func report(_ id: UUID, token: UUID, progress: Double, text: String) {
+    private func report(_ id: UUID, token: UUID, progress: Double, text: PreviewDelta) {
         guard token == generation, let index = uploads.firstIndex(where: { $0.id == id }), uploads[index].job.status == .transcribing else { return }
-        uploads[index].job.progress = progress; uploads[index].job.message = text.isEmpty ? "Preparing audio…" : text
+        if preview.receive(text, for: id, fraction: progress), uploads[index].job.progress != progress { uploads[index].job.progress = progress }
     }
-    func update(_ id: UUID, text: String, cues: [TranscriptCue]) { change(id) { $0.job.transcript?.text = text; $0.job.transcript?.cues = cues.isEmpty ? nil : cues.map(\.validatingWordTiming) } }
+    @discardableResult func update(_ id: UUID, text: String, cues: [TranscriptCue]) -> Bool { change(id) { $0.job.transcript?.text = text; $0.job.transcript?.cues = cues.isEmpty ? nil : cues.map(\.validatingWordTiming) } }
     func export(_ ids: Set<UUID>) { NSApp.keyWindow?.makeFirstResponder(nil); exportSelection = ids; showingExport = !ids.isEmpty }
     func exportWatched(_ id: UUID) async {
         guard let upload = item(id) else { return }
@@ -297,11 +370,16 @@ final class MacStore: ObservableObject {
         deleted.append(removed); uploads.removeAll { ids.contains($0.id) }; selection.subtract(ids)
         guard persist() else { uploads = prior; deleted = priorDeleted; return }
         if active { generation = UUID(); task?.cancel(); models.cancelDownload(); await task?.value }
-        for id in ids { removeWork(id) }
+        for id in ids where item(id) == nil { removeWork(id) }
     }
     func undoDelete() {
         guard let batch = deleted.popLast() else { return }
-        uploads.append(contentsOf: batch.filter { restored in !uploads.contains { $0.id == restored.id } }); persist(restoring: Set(batch.map(\.id)))
+        let previous = uploads
+        uploads.append(contentsOf: batch.filter { restored in !uploads.contains { $0.id == restored.id } })
+        if !persist(restoring: Set(batch.map(\.id))) {
+            uploads = previous
+            deleted.append(batch)
+        }
     }
-    func prepareToQuit() async { watcher.stop(); task?.cancel(); models.cancelDownload(); models.cancelLinkedModelImport(); await task?.value; persist() }
+    func prepareToQuit() async { NSApp.keyWindow?.makeFirstResponder(nil); await InferenceCalibration.shared.drain(); watcher.stop(); task?.cancel(); models.cancelDownload(); models.cancelLinkedModelImport(); await task?.value; persist() }
 }

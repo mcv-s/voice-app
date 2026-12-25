@@ -82,7 +82,7 @@ actor OfflineRecognizer {
 
     private func prepareNeuralRecognizer(for model: CaptionModel) async {
         let useNeuralSenseVoice = model == .senseVoice && !neuralSenseVoiceFailed && ModelCatalog.neuralEngineInstalled(model)
-        if useNeuralSenseVoice, await SpeechCompute.prefersNeuralEngine() {
+        if useNeuralSenseVoice, await RuntimeSelection.coreML(.file) == .cpuAndNeuralEngine {
             if neuralSenseVoice == nil, let ready = await SenseVoiceNeuralCache.shared.ready {
                 if let session { SherpaOnnxDestroyOfflineRecognizer(session); self.session = nil }
                 neuralSenseVoice = ready
@@ -94,6 +94,8 @@ actor OfflineRecognizer {
 
     func decodeWindow(_ samples: [Float], model: CaptionModel) async throws -> String {
         try Task.checkCancellation()
+        try RuntimeSelection.checkPermit()
+        if neuralSenseVoice != nil, await RuntimeSelection.coreML(.file) == .cpuOnly { neuralSenseVoice = nil }
         if let neuralSenseVoice {
             do {
                 let text = try await neuralSenseVoice.decode(samples: samples)
@@ -110,7 +112,11 @@ actor OfflineRecognizer {
             buffer.baseAddress.flatMap { decode(recognizer, samples: $0, count: Int32(buffer.count)) }
         }
         try Task.checkCancellation()
-        guard let text else { throw CaptionError.message("Couldn't decode this part of the recording.") }
+        try RuntimeSelection.checkPermit()
+        guard let text else {
+            if RuntimeSelection.plan?.device == .coreMLProvider { throw RetryOnCPU() }
+            throw CaptionError.message("Couldn't decode this part of the recording.")
+        }
         return text
     }
 
@@ -144,9 +150,9 @@ actor OfflineRecognizer {
         defer { strings.forEach { free($0) } }
         var config = SherpaOnnxOfflineRecognizerConfig()
         config.feat_config.sample_rate = 16000; config.feat_config.feature_dim = spec.featureDim
-        config.model_config.num_threads = 2
-        // The downloaded Unified ONNX graph profiles on the CPU even with the Core ML provider.
-        config.model_config.provider = string("cpu")
+        let plan = RuntimeSelection.local(.sherpa, work: .live)
+        config.model_config.num_threads = plan.threads
+        config.model_config.provider = string(plan.provider)
         config.decoding_method = string("greedy_search")
         switch spec.family {
         case "offlineTransducer":
@@ -177,6 +183,7 @@ actor OfflineRecognizer {
         }
         try Task.checkCancellation()
         guard let recognizer = SherpaOnnxCreateOfflineRecognizer(&config) else {
+            if plan.device == .coreMLProvider { throw RetryOnCPU() }
             throw CaptionError.message("Couldn't load \(model.title). Original text kept.")
         }
         session = recognizer

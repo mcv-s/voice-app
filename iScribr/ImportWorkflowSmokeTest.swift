@@ -149,6 +149,12 @@ extension VoiceStore {
                 report[model.id + "_resume_keeps_committed_cues"] = Array(final.cues.prefix(saved.cues.count)) == saved.cues
                 report[model.id + "_resume_reuses_decoded_audio"] = try normalized.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate == modification
                 report[model.id + "_resume_finishes_at_end"] = try FileCheckpointStore.load(checkpoint, model: model)?.nextSample == saved.totalSamples
+                await worker.releaseModel()
+                let retry = try await worker.transcribe(long, model: model, checkpointURL: checkpoint, normalizedCache: normalized) { _, delta in
+                    if case .resume = delta { return }
+                    assertionFailure("A completed checkpoint should only publish one resume event")
+                }
+                report[model.id + "_save_retry_reuses_complete_result"] = retry.text == final.text && retry.cues == final.cues
                 let warm = try await worker.transcribe(source, model: model) { _, _ in }
                 await worker.releaseModel()
                 let cold = try await worker.transcribe(source, model: model) { _, _ in }

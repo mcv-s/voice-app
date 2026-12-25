@@ -17,7 +17,7 @@ final class GGUFSpeechRecognizer {
 
     init(modelURL: URL) throws {
         let backend = try Self.backend(for: modelURL)
-        let threads = Int32(min(6, ProcessInfo.processInfo.activeProcessorCount))
+        let threads = RuntimeSelection.local(.crisp, work: .file).threads
         guard let session = crispasr_session_open_explicit(modelURL.path, backend, threads) else {
             throw CaptionError.message("The speech model could not be loaded on this device.")
         }

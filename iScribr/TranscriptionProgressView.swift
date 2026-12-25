@@ -1,6 +1,34 @@
 import SwiftUI
 
+/// One preview per serial queue. Updates never enter the persisted job or iCloud.
+@MainActor
+final class TranscriptionPreview: ObservableObject {
+    private(set) var id: UUID?
+    private(set) var document = PreviewDocument()
+    @Published private(set) var revision: UInt64 = 0
+    private var lastListUpdate = -Double.infinity
+
+    func reset() {
+        id = nil
+        document = PreviewDocument()
+        lastListUpdate = -Double.infinity
+        revision &+= 1
+    }
+
+    func receive(_ delta: PreviewDelta, for id: UUID, fraction: Double) -> Bool {
+        if self.id != id { reset(); self.id = id }
+        let old = document.revision
+        document.apply(delta)
+        if document.revision != old { revision &+= 1 }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard fraction >= 0.98 || now - lastListUpdate >= 0.25 else { return false }
+        lastListUpdate = now
+        return true
+    }
+}
+
 struct TranscriptionProgressView: View {
+    @ObservedObject var preview: TranscriptionPreview
     let job: UploadJob
     let paused: Bool
     let backgroundStatus: String
@@ -27,7 +55,15 @@ struct TranscriptionProgressView: View {
                         if !backgroundStatus.isEmpty { Text(backgroundStatus).font(.caption).foregroundColor(.secondary) }
                         Text(job.status == .paused ? "Resume from the last saved section." : AppLayout.isDesktop ? "You can leave this page. Transcription continues in the queue." : "Transcription continues in the background on supported iOS versions. Completed sections are saved, so an interrupted job resumes near where it stopped.")
                             .font(.callout).foregroundColor(.secondary)
-                        if let text = job.message, !text.isEmpty {
+                        if preview.id == job.id && (!preview.document.pages.isEmpty || !preview.document.draft.isEmpty) {
+                            let document = preview.document
+                            LazyVStack(alignment: .leading, spacing: 8) {
+                                ForEach(document.pages.indices, id: \.self) { index in
+                                    Text(document.pages[index]).frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                if !document.draft.isEmpty { Text(document.draft) }
+                            }.font(.title2).lineSpacing(8).textSelection(.enabled)
+                        } else if let text = job.message, !text.isEmpty {
                             Text(text).font(.title2).lineSpacing(8).textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         } else if job.status == .transcribing {
@@ -48,20 +84,22 @@ struct TranscriptionProgressView: View {
                     if dragging || scrolled || !following { following = bottom <= geometry.size.height + 60 }
                     previousTop = top
                 }
-                .onChange(of: job.message) { _ in
-                    guard following, !dragging else { return }
-                    DispatchQueue.main.async { proxy.scrollTo(bottomID, anchor: .bottom) }
+                .onChange(of: preview.revision) { _ in
+                    guard preview.id == job.id, following, !dragging else { return }
+                    DispatchQueue.main.async {
+                        if following && !dragging { proxy.scrollTo(bottomID, anchor: .bottom) }
+                    }
                 }
             }
         }
     }
 }
 
-private struct TranscriptionScrollMetrics: Equatable {
+struct TranscriptionScrollMetrics: Equatable {
     var top: CGFloat?
     var bottom: CGFloat?
 }
-private struct TranscriptionScrollPosition: PreferenceKey {
+struct TranscriptionScrollPosition: PreferenceKey {
     static var defaultValue = TranscriptionScrollMetrics()
     static func reduce(value: inout TranscriptionScrollMetrics, nextValue: () -> TranscriptionScrollMetrics) {
         let next = nextValue()

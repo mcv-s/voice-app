@@ -24,6 +24,20 @@ enum FileCheckpointTests {
         let emptyPosition = try FileCheckpointStore.position(journal, model: .whisper)
         precondition(emptyPosition == nil)
 
+        let revised = root.appendingPathComponent("revised.json")
+        var versioned = empty
+        versioned.inputRevision = "audio-1-model-1"
+        var versionedPass = FileTranscriptionProgress(versioned)
+        try versionedPass.commit([first], through: 16_000, writer: FileCheckpointStore.Writer(revised, resume: versioned, segmented: true))
+        let restored = try FileCheckpointStore.load(revised, model: .whisper)!
+        try restored.validate(revision: "audio-1-model-1")
+        for change in ["audio-2-model-1", "audio-1-model-2"] {
+            do {
+                try restored.validate(revision: change)
+                preconditionFailure("Checkpoint reused after input changed")
+            } catch is CaptionError {}
+        }
+        try empty.validate(revision: "legacy")
         let journalWriter = try FileCheckpointStore.Writer(journal, resume: empty, segmented: true)
         var progress = FileTranscriptionProgress(empty)
         try progress.commit([first], through: 16_000, language: "en", writer: journalWriter)
@@ -47,6 +61,25 @@ enum FileCheckpointTests {
         precondition(originalWindow == currentWindow)
         let foreignModel = try FileCheckpointStore.load(journal, model: .fastConformer)
         precondition(foreignModel == nil)
+
+        // A write failure cannot advance in-memory state or discard a retryable window.
+        let blocked = root.appendingPathComponent("blocked")
+        try Data().write(to: blocked)
+        let failing = try FileCheckpointStore.Writer(blocked.appendingPathComponent("job"), resume: initialRecovery, segmented: true)
+        var interrupted = FileTranscriptionProgress(initialRecovery)
+        do {
+            try interrupted.commit([last], through: 64_000, language: "fr", writer: failing)
+            preconditionFailure("Saving inside a regular file should fail")
+        } catch {
+            precondition(interrupted.state.nextSample == 16_000 && interrupted.state.cues == [first])
+            precondition(interrupted.text == "Hello" && interrupted.state.detectedLanguage == "en")
+        }
+        do {
+            _ = try FileCheckpointStore.Writer(journal, resume: empty, segmented: true)
+            preconditionFailure("A fresh pass erased existing windows")
+        } catch is CaptionError {}
+        let stillComplete = try FileCheckpointStore.load(journal, model: .whisper)
+        precondition(stillComplete?.nextSample == 64_000)
 
         try files.removeItem(at: journal.appendingPathComponent("32000.json"))
         do {

@@ -397,25 +397,32 @@ struct RecentlyDeletedFilesPage: View {
     }
 }
 
-struct CaptionsPanel: View {
+private struct LiveCaptionScroll: View {
+    @ObservedObject var display: LiveCaptionDisplay
+    @State private var following = true
+    @GestureState private var dragging = false
+    @State private var previousTop: CGFloat?
     @EnvironmentObject private var store: VoiceStore
     @AppStorage("captionSize") private var captionSize = 36.0
     @AppStorage("transcriptFont") private var family = "system"
     @AppStorage("transcriptBold") private var bold = false
     @AppStorage("transcriptItalic") private var italic = false
-    let saveAudio: Bool
     var body: some View {
-        VStack(spacing: 14) {
+        GeometryReader { viewport in
             ScrollViewReader { proxy in
                 ScrollView {
-                    if store.captionBlocks.isEmpty {
+                    Color.clear.frame(height: 0).background(GeometryReader { marker in
+                        Color.clear.preference(key: TranscriptionScrollPosition.self,
+                            value: TranscriptionScrollMetrics(top: marker.frame(in: .named("captions")).minY))
+                    })
+                    if display.blocks.isEmpty {
                         Text(store.text.isEmpty ? (store.recording ? "Listening…" : "Start a recording to see speech here.") : store.text)
                             .font(TranscriptTypography.font(size: AppLayout.isDesktop ? min(captionSize, 32) : captionSize, family: family, bold: bold, italic: italic)).lineSpacing(8)
                             .foregroundColor(store.text.isEmpty ? .secondary : .primary)
                             .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled).padding(20)
                     } else {
                         LazyVStack(alignment: .leading, spacing: 18) {
-                            ForEach(store.captionBlocks) { block in
+                            ForEach(display.blocks) { block in
                                 StableCaptionParagraph(block: block,
                                                        size: AppLayout.isDesktop ? min(captionSize, 32) : captionSize,
                                                        family: family, bold: bold, italic: italic)
@@ -424,15 +431,41 @@ struct CaptionsPanel: View {
                         }.padding(20).transaction { $0.animation = nil }
                     }
                     Color.clear.frame(height: 1).id("end")
-                }.background(VoiceTheme.surface, in: RoundedRectangle(cornerRadius: 16))
+                        .background(GeometryReader { marker in
+                            Color.clear.preference(key: TranscriptionScrollPosition.self,
+                                value: TranscriptionScrollMetrics(bottom: marker.frame(in: .named("captions")).maxY))
+                        })
+                }
+                .coordinateSpace(name: "captions")
+                .simultaneousGesture(DragGesture().updating($dragging) { _, reading, _ in reading = true })
+                .onPreferenceChange(TranscriptionScrollPosition.self) { metrics in
+                    guard let top = metrics.top, let bottom = metrics.bottom else { return }
+                    let scrolled = previousTop.map { abs(top - $0) > 1 } ?? false
+                    if dragging || scrolled || !following { following = bottom <= viewport.size.height + 60 }
+                    previousTop = top
+                }
+                .background(VoiceTheme.surface, in: RoundedRectangle(cornerRadius: 16))
                     .overlay {
                         if store.preparingLiveCaptions {
                             VoiceTheme.surface.clipShape(RoundedRectangle(cornerRadius: 16))
                             ProgressView().accessibilityLabel("Preparing live transcription")
                         }
                     }
-                    .onChange(of: store.captionScrollVersion) { _ in proxy.scrollTo("end", anchor: .bottom) }
+                    .onChange(of: store.recording) { active in if active { following = true } }
+                    .onChange(of: display.scrollVersion) { _ in
+                        if following && !dragging { proxy.scrollTo("end", anchor: .bottom) }
+                    }
             }
+        }
+    }
+}
+
+struct CaptionsPanel: View {
+    @EnvironmentObject private var store: VoiceStore
+    let saveAudio: Bool
+    var body: some View {
+        VStack(spacing: 14) {
+            LiveCaptionScroll(display: store.captionDisplay)
             RecordingMeterView(meter: store.recordingMeter, status: store.status,
                                active: store.recording && !store.paused && !store.muted)
             if !store.refinementStatus.isEmpty && !store.recording {
@@ -588,6 +621,7 @@ struct TranscriptPage: View {
                                 Menu {
                                     Button { titleDraft = item.title; renaming = true } label: { Label("Rename", systemImage: "character.cursor.ibeam") }
                                     Button {
+                                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                                         playback.stop()
                                         processingModel = UploadPreferences.model
                                         processing = true

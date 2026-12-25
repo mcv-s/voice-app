@@ -45,7 +45,7 @@ extension MacStore {
         await save(MacSettingsView(store: self), width: 730, height: 570, name: "native-settings")
         await save(MacWatchSettings(service: watcher, store: self), width: 730, height: 570, name: "native-watch-settings")
         let long = Transcript(text: Array(repeating: "A long transcript remains one editable field and the page owns scrolling.", count: 200).joined(separator: "\n"), duration: 600)
-        await save(ScrollView { VStack { MacTranscriptText(transcript: long, playback: MediaPlayback(), save: { _, _ in }); Text("End of transcript") }.padding(28) }, width: 800, height: 600, name: "native-long-transcript")
+        await save(ScrollView { VStack { MacTranscriptText(transcript: long, playback: MediaPlayback(), save: { _, _ in true }); Text("End of transcript") }.padding(28) }, width: 800, height: 600, name: "native-long-transcript")
         NSApp.terminate(nil)
         #endif
     }

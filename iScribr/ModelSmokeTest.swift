@@ -25,6 +25,10 @@ extension VoiceStore {
                 if !ModelCatalog.installed(model), args.contains("--download-models") { await models.install(model) }
                 guard ModelCatalog.installed(model) else { throw CaptionError.message(models.message.isEmpty ? "Model not installed" : models.message) }
                 let fixture = documents.appendingPathComponent("streaming-fixture.wav")
+                if args.contains("--calibrate-files"), model != .apple {
+                    let baseline = try await InferenceCalibration.compare(model, fixture: fixture)
+                    report["warm_file_seconds"] = baseline.timings
+                }
                 let file = try AVAudioFile(forReading: fixture)
                 let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length))!
                 try file.read(into: buffer)

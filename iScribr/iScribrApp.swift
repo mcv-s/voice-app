@@ -13,7 +13,12 @@ struct iScribrApp: App {
         WindowGroup {
             ContentView().overlay { if splash { ZStack { VoiceTheme.background.ignoresSafeArea(); VStack(spacing: 20) { Image("iScribrMark").resizable().scaledToFit().frame(width: 110, height: 110); Text("iScribr").font(.largeTitle.bold()); ProgressView() } } } }.task { try? await Task.sleep(nanoseconds: 600_000_000); splash = false }.environmentObject(store).preferredColorScheme(appearance == "dark" ? .dark : appearance == "light" ? .light : nil)
                 .modifier(PortraitFlip())
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                    InferenceCalibration.shared.cancel()
+                    Task { await SenseVoiceNeuralCache.shared.evict() }
+                }
                 .onChange(of: scenePhase) { phase in
+                    if phase != .active { InferenceCalibration.shared.cancel(); store.flushRecordingProgress() }
                     if phase == .active {
                         store.expireRecentlyDeleted()
                         store.cloudSync.syncNow()

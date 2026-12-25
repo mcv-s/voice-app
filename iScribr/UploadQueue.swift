@@ -4,7 +4,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 import Speech
 
-private struct UploadQueueArchive: Codable {
+private struct UploadQueueArchive: Codable, Sendable {
     var jobs: [UploadJob]
     var deletedBatches: [[UploadJob]]
 }
@@ -37,6 +37,8 @@ final class UploadQueue: ObservableObject {
     private var completedJobs = 0
     private lazy var cloud = UploadCloudSync(directory: Self.directory)
     nonisolated static var directory: URL { VoiceStore.directory.appendingPathComponent("Uploads", isDirectory: true) }
+    let preview = TranscriptionPreview()
+    private let completionCommit = ArchiveCommit()
     private var manifest: URL { Self.directory.appendingPathComponent("queue.json") }
     var activeModel: CaptionModel? { jobs.first { $0.status == .transcribing }?.model }
 
@@ -53,6 +55,7 @@ final class UploadQueue: ObservableObject {
                     if applyClearedUploads() { persist(notifyCloud: false) }
                 } else { jobs = try JSONDecoder().decode([UploadJob].self, from: data) }
                 for index in jobs.indices {
+                    if jobs[index].status == .complete { removeWorkFiles(jobs[index].id) }
                     if jobs[index].status == .transcribing { jobs[index].status = .queued }
                     if jobs[index].status == .queued, let state = try? FileCheckpointStore.position(checkpointURL(jobs[index].id), model: jobs[index].model) {
                         jobs[index].progress = state.fraction
@@ -113,9 +116,12 @@ final class UploadQueue: ObservableObject {
     @discardableResult private func change(_ id: UUID, _ body: (inout UploadJob) -> Void) -> Bool {
         guard let index = jobs.firstIndex(where: { $0.id == id }) else { return false }
         body(&jobs[index])
-        return persist()
+        guard persist(notifyCloud: false) else { return false }
+        cloud.update([jobs[index]], deleted: [])
+        return true
     }
     @discardableResult private func persist(notifyCloud: Bool = true, restoring: Set<UUID> = []) -> Bool {
+        completionCommit.invalidate()
         do { try FileManager.default.createDirectory(at: Self.directory, withIntermediateDirectories: true)
             try JSONEncoder().encode(UploadQueueArchive(jobs: jobs, deletedBatches: deletedBatches)).write(to: manifest, options: .atomic)
             if notifyCloud { cloud.update(jobs, deleted: deletedBatches.flatMap { $0 }, restoring: restoring) }
@@ -408,13 +414,42 @@ final class UploadQueue: ObservableObject {
             }
             while !Task.isCancelled, !self.paused, !self.suspended, token == self.generation,
                   let next = self.jobs.first(where: self.canProcess) {
-                self.change(next.id) { $0.status = .transcribing; $0.message = "Preparing audio…" }
+                await InferenceCalibration.shared.drain()
+                guard !Task.isCancelled, token == self.generation, self.job(next.id)?.status == .queued else { break }
+                self.preview.reset()
+                defer { self.preview.reset() }
+                guard let starting = self.jobs.firstIndex(where: { $0.id == next.id }) else { break }
+                self.jobs[starting].status = .transcribing
+                self.jobs[starting].message = "Preparing audio…"
+                do {
+                    try await self.completionCommit.save(self.manifest, snapshot: {
+                        UploadQueueArchive(jobs: self.jobs, deletedBatches: self.deletedBatches)
+                    }, current: {
+                        token == self.generation && self.job(next.id)?.status == .transcribing
+                    })
+                } catch is CancellationError {
+                    if token == self.generation, self.job(next.id)?.status == .transcribing {
+                        self.change(next.id) { $0.status = .queued }
+                    }
+                    break
+                } catch {
+                    guard token == self.generation else { break }
+                    self.issue = "Couldn’t save the queue. " + error.localizedDescription
+                    savedAllResults = false
+                    if let index = self.jobs.firstIndex(where: { $0.id == next.id }) {
+                        self.jobs[index].status = .failed
+                        self.jobs[index].message = "Couldn’t save the queue. Free space and retry."
+                    }
+                    break
+                }
                 do {
                     await worker.releaseModel(unless: next.model)
                     try Task.checkCancellation()
                     if next.downloadSharedModel == true, next.model.canTranscribeFiles, !ModelCatalog.installed(next.model), let store = self.store {
                         await worker.releaseModel()
-                        self.change(next.id) { $0.message = "Downloading " + next.model.title + "…" }
+                        if let index = self.jobs.firstIndex(where: { $0.id == next.id }) {
+                            self.jobs[index].message = "Downloading " + next.model.title + "…"
+                        }
                         await store.models.install(next.model)
                         try Task.checkCancellation()
                     }
@@ -425,21 +460,40 @@ final class UploadQueue: ObservableObject {
                         await self?.report(next.id, generation: token, progress: progress, text: text)
                     }
                     try Task.checkCancellation()
-                    guard token == self.generation, let previous = self.jobs.firstIndex(where: { $0.id == next.id }) else { break }
-                    let inProgress = self.jobs[previous]
-                    guard self.change(next.id, {
-                        $0.status = .complete; $0.progress = 1; $0.message = nil; $0.duration = result.duration
-                        $0.downloadSharedModel = nil
-                        $0.transcript = Transcript(id: next.id, text: result.text, originalText: next.transcript?.text, generatedTitle: URL(fileURLWithPath: next.name).deletingPathExtension().lastPathComponent, cues: result.cues, duration: result.duration)
-                    }) else {
-                        // Keep the final checkpoint and source available for a retry.
-                        var queued = inProgress
-                        queued.status = .queued
-                        queued.message = "Progress saved"
-                        self.jobs[previous] = queued
+                    guard token == self.generation, var finished = self.job(next.id) else { break }
+                    finished.status = .complete
+                    finished.progress = 1
+                    finished.message = nil
+                    finished.duration = result.duration
+                    finished.downloadSharedModel = nil
+                    finished.transcript = Transcript(id: next.id, text: result.text,
+                        originalText: next.transcript?.text,
+                        generatedTitle: URL(fileURLWithPath: next.name).deletingPathExtension().lastPathComponent,
+                        cues: result.cues, duration: result.duration)
+                    do {
+                        try await self.completionCommit.save(self.manifest, snapshot: {
+                            var entries = self.jobs
+                            guard let index = entries.firstIndex(where: { $0.id == next.id }) else { throw CancellationError() }
+                            entries[index] = finished
+                            return UploadQueueArchive(jobs: entries, deletedBatches: self.deletedBatches)
+                        }, finalizing: true, current: {
+                            token == self.generation && self.job(next.id)?.status == .transcribing
+                        })
+                    } catch is CancellationError { throw CancellationError() }
+                    catch {
+                        guard token == self.generation, let index = self.jobs.firstIndex(where: { $0.id == next.id }) else { break }
+                        // Retry reads the fully committed checkpoint, without running inference again.
+                        let message = "Couldn't save the transcript. Free space and retry. " + error.localizedDescription
+                        self.jobs[index].status = .failed
+                        self.jobs[index].message = message
+                        self.issue = message
                         savedAllResults = false
                         break
                     }
+                    guard token == self.generation, let index = self.jobs.firstIndex(where: { $0.id == next.id }) else { break }
+                    self.jobs[index] = finished
+                    self.cloud.update([finished], deleted: [], deferredIndex: true)
+                    InferenceCalibration.shared.schedule(next.model)
                     self.completedJobs += 1
                     try? FileManager.default.removeItem(at: self.checkpointURL(next.id))
                     try? FileManager.default.removeItem(at: self.normalizedURL(next.id))
@@ -458,14 +512,10 @@ final class UploadQueue: ObservableObject {
             await worker.releaseModel()
         }
     }
-    private func report(_ id: UUID, generation token: UUID, progress: Double, text: String) {
+    private func report(_ id: UUID, generation token: UUID, progress: Double, text: PreviewDelta) {
         guard token == generation, let index = jobs.firstIndex(where: { $0.id == id }), jobs[index].status == .transcribing else { return }
-        let message = text.isEmpty ? "Listening for speech…" : text
-        if jobs[index].progress != progress || jobs[index].message != message {
-            var job = jobs[index]
-            job.progress = progress
-            job.message = message
-            jobs[index] = job
+        if preview.receive(text, for: id, fraction: progress), jobs[index].progress != progress {
+            jobs[index].progress = progress
         }
         if sharedBackgroundTask == nil, background.hasExecution, backgroundStatus != background.message {
             backgroundStatus = background.message
@@ -473,10 +523,13 @@ final class UploadQueue: ObservableObject {
         background.report(file: jobs[index].name, fraction: progress, completed: completedJobs,
                           remaining: jobs.filter { $0.status == .queued || $0.status == .transcribing }.count)
     }
-    func update(_ id: UUID, cues: [TranscriptCue], text: String) {
+    @discardableResult func update(_ id: UUID, cues: [TranscriptCue], text: String) -> Bool {
         let cues = cues.map(\.validatingWordTiming)
-        change(id) { $0.transcript?.text = text; $0.transcript?.cues = cues.isEmpty ? nil : cues }
-        if let note = job(id)?.savedNoteID { store?.update(note, text: text, cues: cues) }
+        guard change(id, { $0.transcript?.text = text; $0.transcript?.cues = cues.isEmpty ? nil : cues }) else { return false }
+        if let note = job(id)?.savedNoteID, let store, store.recordings.contains(where: { $0.id == note }) {
+            return store.update(note, text: text, cues: cues)
+        }
+        return true
     }
     func saveToNotes(_ ids: Set<UUID>) async throws {
         guard let store else { return }

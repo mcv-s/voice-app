@@ -171,7 +171,7 @@ extension VoiceStore {
                 let staged = RecordingCheckpoint.stagedAudio(in: VoiceStore.directory, named: id.uuidString + ".caf")
                 var checkpointReady = false
                 for _ in 0..<100 {
-                    let item = try JSONDecoder().decode(Transcript.self, from: Data(contentsOf: checkpoint))
+                    let item = try RecordingCheckpoint.recover(checkpoint)
                     if item.duration >= 2, !item.text.isEmpty, FileManager.default.fileExists(atPath: staged.path) {
                         checkpointReady = true
                         break

@@ -3,7 +3,7 @@ import Combine
 
 /// Append-only revisions avoid replacing another device's library with an empty
 /// library after reinstall. Revisions and audio are retained until Recently Deleted is cleared.
-struct CloudRecording: Codable {
+struct CloudRecording: Codable, Sendable {
     var transcript: Transcript
     var deleted: Bool
     var modified: Date
@@ -29,6 +29,7 @@ final class ICloudSync: ObservableObject {
     @Published private(set) var syncing = false
     var onRestore: (([Transcript], [Transcript]) -> Void)?
     private var entries: [UUID: CloudRecording] = [:]
+    private let indexWriter = ArchiveCommit()
     private let directory: URL
     private let worker = ICloudFileWorker()
     private let query = NSMetadataQuery()
@@ -76,6 +77,16 @@ final class ICloudSync: ObservableObject {
         syncNow()
     }
 
+    func committed(_ item: Transcript) {
+        guard !suspended, item.unfinished != true, !isRecordingCleared(item.id),
+              entries[item.id]?.deleted != true else { return }
+        entries[item.id] = CloudRecording(transcript: item, deleted: false, modified: .now, revision: UUID())
+        indexWriter.schedule(stateURL, snapshot: { Array(self.entries.values) }) { [weak self] error in
+            if let error { self?.status = "Couldn't prepare iCloud backup. " + error.localizedDescription }
+            else { self?.syncNow() }
+        }
+    }
+
     func update(recordings: [Transcript], deleted: [Transcript]) {
         guard !suspended else { return }
         do {
@@ -114,6 +125,7 @@ final class ICloudSync: ObservableObject {
     }
 
     private func saveState() throws {
+        indexWriter.cancelPending()
         try JSONEncoder().encode(Array(entries.values)).write(to: stateURL, options: .atomic)
     }
 
@@ -162,6 +174,7 @@ final class ICloudSync: ObservableObject {
     /// Reset removes local data only. Never propagate an empty library to iCloud.
     func suspendForReset() async {
         suspended = true; requested = false
+        indexWriter.cancelPending()
         await task?.value
         entries = [:]
         status = "Local data reset. Restoring iCloud recordings…"

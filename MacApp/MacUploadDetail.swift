@@ -26,7 +26,7 @@ struct MacUploadDetail: View {
                             ModelDownloadState(library: library, model: item.job.model)
                         }.padding(28).frame(maxWidth: 940).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                     } else {
-                        TranscriptionProgressView(job: item.job, paused: store.paused, backgroundStatus: "")
+                        TranscriptionProgressView(preview: store.preview, job: item.job, paused: store.paused, backgroundStatus: "")
                     }
                 } else {
                     ScrollView {

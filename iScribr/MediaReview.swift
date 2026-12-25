@@ -7,7 +7,7 @@ struct TranscriptTextArea: View {
     let cues: [TranscriptCue]
     @ObservedObject var playback: MediaPlayback
     var editable = true
-    var save: (String, [TranscriptCue]) -> Void
+    var save: (String, [TranscriptCue]) -> Bool
     @AppStorage("captionSize") private var size = 36.0
     @AppStorage("transcriptFont") private var family = "system"
     @AppStorage("transcriptBold") private var bold = false
@@ -45,7 +45,7 @@ private struct NativeTranscriptTextView: UIViewRepresentable {
     let style: TranscriptTextStyle
     let layoutRevision: Int
     let layoutChanged: () -> Void
-    let save: (String, [TranscriptCue]) -> Void
+    let save: (String, [TranscriptCue]) -> Bool
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeUIView(context: Context) -> UITextView {
         let view = UITextView(usingTextLayoutManager: true)
@@ -272,8 +272,7 @@ private struct NativeTranscriptTextView: UIViewRepresentable {
             pendingSave?.cancel(); pendingSave = nil
             guard dirty else { return }
             // Commit after a typing pause, on focus loss, navigation, or backgrounding.
-            dirty = false
-            source.save(document.text, document.cues)
+            dirty = !source.save(document.text, document.cues)
         }
         func detach() {
             flush()

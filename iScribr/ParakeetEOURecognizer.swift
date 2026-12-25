@@ -4,30 +4,10 @@ import CoreML
 import UIKit
 #endif
 
-enum SpeechCompute {
-    static let hasNeuralEngine: Bool = {
-        guard #available(iOS 17, macOS 14, *) else { return false }
-        return MLModel.availableComputeDevices.contains {
-            if case .neuralEngine = $0 { return true }
-            return false
-        }
-    }()
-
-    static func prefersNeuralEngine() async -> Bool {
-        guard hasNeuralEngine else { return false }
-        #if os(iOS)
-        return await MainActor.run { UIApplication.shared.applicationState == .active }
-        #else
-        return true
-        #endif
-    }
-}
-
-
 actor ParakeetEOURecognizer {
     private var encoder: MLModel?
     private var encoderURL: URL?
-    private var usingNeuralEngine = false
+    private var encoderUnits: MLComputeUnits = .cpuOnly
     private var rejectedAcceleration = false
     private var decoder: RnntDecoder?
     private var tokenizer: Tokenizer?
@@ -46,7 +26,7 @@ actor ParakeetEOURecognizer {
         let root = ModelCatalog.directory(model).appendingPathComponent("160ms")
         encoderURL = root.appendingPathComponent("streaming_encoder.mlmodelc")
         rejectedAcceleration = false
-        try loadEncoder(prefersAcceleration: await SpeechCompute.prefersNeuralEngine())
+        try loadEncoder(units: await RuntimeSelection.coreML(RuntimeSelection.plan == nil ? .live : .file))
         // The small, repeatedly called decoder and joiner stay on the CPU.
         let config = MLModelConfiguration()
         config.computeUnits = .cpuOnly
@@ -57,20 +37,20 @@ actor ParakeetEOURecognizer {
         try resetCaches()
         audio = []; tokens = []; finished = false; lines = []; processedFrames = 0; lineStartFrame = 0; segment = 0
     }
-    private func loadEncoder(prefersAcceleration: Bool) throws {
+    private func loadEncoder(units: MLComputeUnits) throws {
         guard let encoderURL else { throw CaptionError.message("No active Parakeet stream.") }
-        let accelerate = prefersAcceleration && !rejectedAcceleration
-        guard encoder == nil || accelerate != usingNeuralEngine else { return }
+        let requested: MLComputeUnits = rejectedAcceleration ? .cpuOnly : units
+        guard encoder == nil || requested != encoderUnits else { return }
         let config = MLModelConfiguration()
-        config.computeUnits = accelerate ? .cpuAndNeuralEngine : .cpuOnly
+        config.computeUnits = requested
         do {
             encoder = try MLModel(contentsOf: encoderURL, configuration: config)
-            usingNeuralEngine = accelerate
-        } catch where accelerate {
+            encoderUnits = requested
+        } catch where requested != .cpuOnly {
             rejectedAcceleration = true
             config.computeUnits = .cpuOnly
             encoder = try MLModel(contentsOf: encoderURL, configuration: config)
-            usingNeuralEngine = false
+            encoderUnits = .cpuOnly
         }
     }
 
@@ -78,11 +58,11 @@ actor ParakeetEOURecognizer {
         guard let encoder else { throw CaptionError.message("No active Parakeet stream.") }
         do {
             return try encoder.prediction(from: inputs)
-        } catch where usingNeuralEngine {
+        } catch where encoderUnits != .cpuOnly {
             // iOS can revoke accelerator access after the active-state check.
             // Retry the same encoder inputs before committing any cache changes.
             rejectedAcceleration = true
-            try loadEncoder(prefersAcceleration: false)
+            try loadEncoder(units: .cpuOnly)
             guard let fallback = self.encoder else { throw error }
             return try fallback.prediction(from: inputs)
         }
@@ -111,7 +91,7 @@ actor ParakeetEOURecognizer {
         audio.append(contentsOf: samples)
         if final { audio.append(contentsOf: [Float](repeating: 0, count: 16000)); finished = true }
         if audio.count >= 2560 {
-            try loadEncoder(prefersAcceleration: await SpeechCompute.prefersNeuralEngine())
+            try loadEncoder(units: await RuntimeSelection.coreML(RuntimeSelection.plan == nil ? .live : .file))
         }
         while audio.count >= 2560 {
             try Task.checkCancellation()
