@@ -33,8 +33,7 @@ final class UploadBackgroundProcessing {
             requested = true; message = "Requesting background processing…"
             submission = Task { [weak self] in
                 do {
-                    if #available(iOS 27.0, *) { try await BGTaskScheduler.shared.submitTaskRequest(request) }
-                    else { try await Task.detached(priority: .userInitiated) { try BGTaskScheduler.shared.submit(request) }.value }
+                    try await ShareProcessingRequest.submit(request)
                 } catch is CancellationError {
                 } catch {
                     guard let self, self.requested else { return }

@@ -5,13 +5,16 @@ enum ShareProcessingRequest {
         try await submit(BGProcessingTaskRequest(identifier: ShareInbox.processingIdentifier))
     }
 
-    private static func submit(_ request: BGTaskRequest) async throws {
+    static func submit(_ request: BGTaskRequest) async throws {
+        // Xcode 26 only knows the synchronous submit(_:) API.
+        #if compiler(>=6.4)
         if #available(iOS 27.0, *) {
             try await BGTaskScheduler.shared.submitTaskRequest(request)
-        } else {
-            try await Task.detached(priority: .userInitiated) {
-                try BGTaskScheduler.shared.submit(request)
-            }.value
+            return
         }
+        #endif
+        try await Task.detached(priority: .userInitiated) {
+            try BGTaskScheduler.shared.submit(request)
+        }.value
     }
 }
