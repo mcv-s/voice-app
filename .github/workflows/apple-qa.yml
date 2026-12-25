@@ -9,7 +9,7 @@ permissions:
 
 concurrency:
   group: apple-qa-intel-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   speech:
@@ -55,7 +55,7 @@ jobs:
         with:
           persist-credentials: false
       - run: bash scripts/test-adaptive.sh
-      - run: bash scripts/test-store.sh
+      - run: bash scripts/test-store.sh --measure
         if: ${{ !cancelled() }}
       - run: bash scripts/test-exports.sh
         if: ${{ !cancelled() }}

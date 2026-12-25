@@ -113,6 +113,7 @@ final class IndexedArchive<Row: LibraryRow> {
 
     private func commit(_ url: URL, _ plan: Plan, fail: Bool = false) throws {
         try requireWritable()
+        let start = ProcessInfo.processInfo.systemUptime
         if db == nil {
             // A new empty store can be needed after the explicit local reset.
             _ = try open(url) { plan.layout.map { _ in [] } }
@@ -126,6 +127,10 @@ final class IndexedArchive<Row: LibraryRow> {
         order = plan.layout
         previous = plan.rows
         invalidate()
+        if ProcessInfo.processInfo.arguments.contains("--trace-transcription") {
+            let elapsed = ProcessInfo.processInfo.systemUptime - start
+            print("Local transaction changed=\(plan.changes.count) removed=\(removed.count) seconds=\(elapsed)")
+        }
     }
 
     func write(_ url: URL, _ groups: [[Row]]) throws {
@@ -205,10 +210,12 @@ private final class LibraryDatabase {
         handle = pointer
         try run("PRAGMA synchronous=FULL")
         if create {
-            try run("CREATE TABLE items(id TEXT PRIMARY KEY, data BLOB NOT NULL, search TEXT NOT NULL)")
+            try run("CREATE TABLE items(item INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, data BLOB NOT NULL, search TEXT NOT NULL)")
             try run("CREATE TABLE layout(id INTEGER PRIMARY KEY CHECK(id=1), data BLOB NOT NULL)")
             // Older SQLite builds can still serve exact substring queries.
-            try? run("CREATE VIRTUAL TABLE terms USING fts5(search, tokenize='trigram')")
+            // Keep the text in items. The index only needs document IDs for
+            // substring lookup, not a third copy of every transcript or offsets.
+            try? run("CREATE VIRTUAL TABLE terms USING fts5(search, content='items', content_rowid='item', tokenize='trigram', detail=none)")
             try run("PRAGMA user_version=1")
         } else {
             guard try integer("PRAGMA user_version") == 1 else { throw CocoaError(.fileReadCorruptFile) }
@@ -269,11 +276,14 @@ private final class LibraryDatabase {
     }
 
     func search(_ term: String) throws -> Set<UUID> {
-        let indexed = fullText && term.count >= 3 && !term.contains("\0")
-        let sql = indexed ? "SELECT id FROM items JOIN terms ON terms.rowid=items.rowid WHERE terms MATCH ?" :
+        // LIKE can use a detail-free trigram index. Wildcards and embedded
+        // NUL must retain their literal meaning, so use instr for those.
+        let indexed = fullText && term.count >= 3 && term.utf8.count < 4096 &&
+            !term.contains("\0") && !term.contains("%") && !term.contains("_")
+        let sql = indexed ? "SELECT id FROM items JOIN terms ON terms.rowid=items.rowid WHERE terms.search LIKE ?" :
             "SELECT id FROM items WHERE instr(search,?)>0"
         return try query(sql) { stmt in
-            try bind(indexed ? "\"" + term.replacingOccurrences(of: "\"", with: "\"\"") + "\"" : term, 1, stmt)
+            try bind(indexed ? "%" + term + "%" : term, 1, stmt)
             var ids = Set<UUID>()
             while true {
                 switch sqlite3_step(stmt) {
@@ -304,7 +314,7 @@ private final class LibraryDatabase {
         }
         for id in removing { try execute("DELETE FROM items WHERE id=?", id: id) }
         for change in changes {
-            try query("INSERT INTO items VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data, search=excluded.search") { s in
+            try query("INSERT INTO items(id,data,search) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data, search=excluded.search") { s in
                 try bind(change.id.uuidString, 1, s)
                 try bind(change.data, 2, s)
                 try bind(change.text, 3, s)

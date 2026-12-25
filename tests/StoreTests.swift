@@ -21,6 +21,8 @@ enum StoreTests {
         precondition(loaded == [source])
         precondition(store.search("AFE speaker 999") == [source[999].id])
         precondition(store.search("fé")?.count == source.count && store.search("\"")?.isEmpty == true)
+        precondition(store.search("spe%ker")?.isEmpty == true && store.search("spe_ker")?.isEmpty == true)
+        precondition(store.search("e s")?.count == source.count && store.search("ker 999") == [source[999].id])
         print("PASS 1,000-item migration, ordered read and literal Unicode search")
 
         func reopened() throws -> [[Entry]] {
