@@ -13,7 +13,8 @@ concurrency:
 
 jobs:
   speech:
-    runs-on: macos-15
+    # Keep the same Xcode while using the newer Apple silicon runner image.
+    runs-on: macos-26
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
     timeout-minutes: 30
