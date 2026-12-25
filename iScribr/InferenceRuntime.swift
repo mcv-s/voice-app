@@ -72,7 +72,7 @@ enum RuntimeSelection {
         return .automatic
     }()
     // Enable only on a slice linked with a verified Core ML EP registration.
-    #if ISCRIBR_ORT_COREML
+    #if canImport(VerifiedSherpaCoreML)
     static let coreMLProvider = true
     #else
     static let coreMLProvider = false
@@ -111,7 +111,7 @@ enum RuntimeSelection {
     }
 
     static func checkPermit() throws {
-        guard let device = plan?.device, device == .metal || device == .coreMLProvider else { return }
+        guard let device = plan?.device, device == .metal || device == .coreMLProvider || device == .all || device == .gpuAndCPU else { return }
         if permit?.invalid == true || ProcessInfo.processInfo.thermalState.rawValue >= 2 || ProcessInfo.processInfo.isLowPowerModeEnabled {
             throw RetryOnCPU()
         }
@@ -136,12 +136,13 @@ enum RuntimeSelection {
         let h = await HardwareMonitor.snapshot()
         let eligible = InferencePolicy.candidates(.coreML, work: work, on: h, mode: mode)
         var device = eligible[0].device
-        if work == .file, let selected = plan, selected.device == .cpu && selected.threads == 0 {
-            device = .cpu
+        if work == .file, let selected = plan, selected.threads == 0 {
+            device = eligible.contains(selected) ? selected.device : .cpu
         }
         if permit?.invalid == true { device = .cpu }
         switch device {
         case .neuralAndCPU: return .cpuAndNeuralEngine
+        case .gpuAndCPU: return .cpuAndGPU
         case .all: return .all
         default: return .cpuOnly
         }
@@ -181,7 +182,7 @@ actor InferenceCoordinator {
         let receipt = model.isLinked ? model.rawValue : (model.spec?.receipt ?? model.rawValue)
         let identity = [build, p.operatingSystemVersionString, String(p.processorCount),
                         String(p.physicalMemory), String(h.desktop), String(h.metal), String(h.neural), String(RuntimeSelection.coreMLProvider),
-                        RuntimeSelection.runtime(for: model).rawValue, "file-v1", receipt].joined(separator: "|")
+                        RuntimeSelection.runtime(for: model).rawValue, "file-v2", receipt].joined(separator: "|")
         return prefix(model) + Data(SHA256.hash(data: Data(identity.utf8))).base64EncodedString()
     }
 
@@ -191,7 +192,7 @@ actor InferenceCoordinator {
             coreMLProvider: RuntimeSelection.coreMLProvider, mode: RuntimeSelection.mode)
     }
 
-    func select(_ model: CaptionModel, on h: ResourceSnapshot) -> ExecutionPlan {
+    func select(_ model: CaptionModel, on h: ResourceSnapshot, duration: Double = 0) -> ExecutionPlan {
         let permitted = recovery.snapshot(h, at: ProcessInfo.processInfo.systemUptime)
         let plans = options(model, on: RuntimeSelection.mode == .automatic ? permitted : h)
         if let forced = RuntimeSelection.calibration, plans.contains(forced) { return forced }
@@ -203,8 +204,17 @@ actor InferenceCoordinator {
         if rejected.contains(id), RuntimeSelection.mode == .automatic { return plans[0].cpuFallback }
         loadProfiles()
         if RuntimeSelection.mode == .automatic, !h.constrained, h.active,
-           let chosen = profiles?[id]?.winner(among: plans) { return chosen }
+           let chosen = profiles?[id]?.winner(among: plans, sustained: duration >= 60) { return chosen }
         return plans[0]
+    }
+
+    func observe(_ model: CaptionModel, plan: ExecutionPlan, hardware: ResourceSnapshot, elapsed: Double, audio: Double) {
+        guard RuntimeSelection.mode == .automatic, audio >= 60, hardware.active, !hardware.constrained else { return }
+        let id = key(model, hardware)
+        guard var p = profiles?[id], !rejected.contains(id) else { return }
+        p.observe(plan, elapsed: elapsed, audio: audio)
+        profiles?[id] = p
+        try? writeProfiles()
     }
 
     func needsCalibration(_ model: CaptionModel, on h: ResourceSnapshot) -> Bool {

@@ -9,6 +9,7 @@ struct FileTranscriptionCheckpoint: Codable, Sendable {
     var detectedLanguage: String? = nil
     var inputRevision: String? = nil
     var committedWindows: Int? = nil
+    var provisional: Bool? = nil
     func validate(revision: String) throws {
         if let inputRevision, inputRevision != revision {
             throw CaptionError.message("The source audio or model changed. Start a new transcription to use the new version.")
@@ -27,6 +28,7 @@ enum FileCheckpointStore {
         let previous: Int64
         let boundary: Int64
         let token: UUID
+        var provisional: Bool? = nil
     }
 
     private static func index(in folder: URL) throws -> Index? {
@@ -35,6 +37,7 @@ enum FileCheckpointStore {
         let value = try JSONDecoder().decode(Index.self, from: Data(contentsOf: url))
         guard value.version == 2, value.count > 0, value.previous >= 0,
               value.previous < value.boundary, value.boundary <= value.totalSamples,
+              value.provisional != true || value.boundary < value.totalSamples,
               Int64(value.count) <= value.boundary else { throw invalidCheckpoint }
         return value
     }
@@ -50,13 +53,13 @@ enum FileCheckpointStore {
             return nil
         }
         guard window.model == index.model, window.inputRevision == index.inputRevision,
-              window.totalSamples == index.totalSamples, window.sequence == number,
+              (window.totalSamples == index.totalSamples || (number < index.count && window.provisional == true && window.nextSample < window.totalSamples)), window.sequence == number,
               window.token != nil, window.firstSample >= 0, window.nextSample > window.firstSample,
               window.nextSample <= index.totalSamples else { throw invalidCheckpoint }
         if number == index.count {
             // A retry may have replaced a corrupt tail just before a crash.
             guard window.token == index.token else { return nil }
-            guard window.firstSample == index.previous, window.nextSample == index.boundary else { throw invalidCheckpoint }
+            guard window.provisional == index.provisional, window.firstSample == index.previous, window.nextSample == index.boundary else { throw invalidCheckpoint }
         }
         return window
     }
@@ -72,7 +75,7 @@ enum FileCheckpointStore {
         if let head = try index(in: url) {
             guard head.model == model else { return nil }
             var result = FileTranscriptionCheckpoint(model: model, nextSample: 0, totalSamples: head.totalSamples,
-                cues: [], inputRevision: head.inputRevision, committedWindows: 0)
+                cues: [], inputRevision: head.inputRevision, committedWindows: 0, provisional: head.provisional)
             for number in 1...head.count {
                 try Task.checkCancellation()
                 guard let part = try indexedWindow(number, in: url, index: head) else {
@@ -152,7 +155,7 @@ enum FileCheckpointStore {
                 (resume.committedWindows != nil || resume.nextSample == 0)
             if let url, existingDirectory == true, let head = try FileCheckpointStore.index(in: url) {
                 guard head.model == resume.model, head.inputRevision == resume.inputRevision,
-                      head.totalSamples == resume.totalSamples, let count = resume.committedWindows,
+                      (head.provisional == true || head.totalSamples == resume.totalSamples), let count = resume.committedWindows,
                       (count == head.count && resume.nextSample == head.boundary) ||
                       (count == head.count - 1 && resume.nextSample == head.previous) else {
                     throw FileCheckpointStore.invalidCheckpoint
@@ -174,12 +177,12 @@ enum FileCheckpointStore {
                 let token = indexed ? UUID() : nil
                 let window = Window(model: state.model, firstSample: firstSample, nextSample: state.nextSample,
                                     totalSamples: state.totalSamples, cues: cues, detectedLanguage: state.detectedLanguage, inputRevision: state.inputRevision,
-                                    sequence: state.committedWindows, token: token)
+                                    sequence: state.committedWindows, token: token, provisional: state.provisional)
                 if let token, let count = state.committedWindows, let revision = state.inputRevision {
                     let part = url.appendingPathComponent("part-\(count).json")
                     try encoder.encode(window).write(to: part, options: FileCheckpointStore.writeOptions)
                     let head = Index(version: 2, model: state.model, inputRevision: revision, totalSamples: state.totalSamples,
-                                     count: count, previous: firstSample, boundary: state.nextSample, token: token)
+                                     count: count, previous: firstSample, boundary: state.nextSample, token: token, provisional: state.provisional)
                     try encoder.encode(head).write(to: url.appendingPathComponent("index.json"), options: FileCheckpointStore.writeOptions)
                     return
                 }
@@ -201,6 +204,7 @@ enum FileCheckpointStore {
         let inputRevision: String?
         let sequence: Int?
         let token: UUID?
+        var provisional: Bool? = nil
     }
 
     private static func directoryStatus(_ url: URL) -> Bool? {
@@ -332,6 +336,11 @@ struct FileTranscriptionProgress {
         text = state.text
     }
 
+    mutating func updateLength(_ total: Int64, provisional: Bool) {
+        state.totalSamples = total
+        state.provisional = provisional ? true : nil
+    }
+
     mutating func commit(_ cues: [TranscriptCue], through boundary: Int64, language: String? = nil,
                          writer: FileCheckpointStore.Writer) throws {
         let first = state.nextSample
@@ -362,5 +371,93 @@ struct FileTranscriptionProgress {
 
     func result(duration: Double) -> FileTranscription {
         FileTranscription(text: text, cues: state.cues, duration: duration)
+    }
+}
+
+/// One producer (the media reader), one consumer (the recognizer). Retain
+/// two seconds behind the current window for overlap and a CPU retry. Neither
+/// task blocks a cooperative executor thread while the other is busy.
+actor SpeechPipe {
+    private let capacity: Int
+    private var blocks: [[Float]] = []
+    private var start: Int64 = 0
+    private var end: Int64 = 0
+    private var closed = false
+    private var failure: Error?
+    private var producer: CheckedContinuation<Void, Never>?
+    private var consumer: CheckedContinuation<Void, Never>?
+
+    init(capacity: Int = 40 * 16000) { self.capacity = capacity }
+
+    func append(_ block: [Float]) async throws {
+        guard !block.isEmpty else { return }
+        while end - start >= capacity && !closed {
+            await withCheckedContinuation { producer = $0 }
+        }
+        try Task.checkCancellation()
+        guard !closed else { throw CancellationError() }
+        blocks.append(block)
+        end += Int64(block.count)
+        consumer?.resume()
+        consumer = nil
+    }
+
+    func finish(_ error: Error? = nil) {
+        guard !closed else { return }
+        failure = error
+        closed = true
+        producer?.resume()
+        producer = nil
+        consumer?.resume()
+        consumer = nil
+    }
+
+    func read(from first: Int64, count: Int64) async throws -> (samples: [Float], total: Int64?) {
+        guard first >= start, count > 0, count + 32000 < capacity else {
+            throw CaptionError.message("Invalid audio window.")
+        }
+        let limit = first + count
+        while true {
+            try Task.checkCancellation()
+            if let failure { throw failure }
+            while let block = blocks.first, start + Int64(block.count) <= first - 32000 {
+                start += Int64(block.count)
+                blocks.removeFirst()
+            }
+            producer?.resume()
+            producer = nil
+            // One extra frame distinguishes an exact window at EOF from a
+            // provisional duration. EOF is published only after the CAF closes.
+            if closed || end > limit { break }
+            await withCheckedContinuation { consumer = $0 }
+        }
+        guard end > first else { throw CaptionError.message("No audio at this position.") }
+        var samples: [Float] = []
+        samples.reserveCapacity(Int(min(end, limit) - first))
+        var position = start
+        for block in blocks {
+            let last = position + Int64(block.count)
+            if last > first {
+                let offset = Int(max(first - position, 0))
+                samples.append(contentsOf: block[offset..<Int(min(last, limit) - position)])
+            }
+            if last >= limit { break }
+            position = last
+        }
+        return (samples, closed ? end : nil)
+    }
+}
+
+/// Discard only sustained near-digital silence. Keep a quarter second
+/// around possible speech and preserve the original sample coordinates.
+enum SpeechActivity {
+    static func range(_ samples: [Float]) -> Range<Int> {
+        let padding = 4000
+        let quiet: Float = 0.00001
+        guard let first = samples.firstIndex(where: { abs($0) > quiet }),
+              let last = samples.lastIndex(where: { abs($0) > quiet }) else { return 0..<0 }
+        let lower = first >= 16000 ? first - padding : 0
+        let upper = samples.count - last >= 16000 ? last + padding + 1 : samples.count
+        return lower..<upper
     }
 }

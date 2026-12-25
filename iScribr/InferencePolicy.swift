@@ -2,7 +2,7 @@ import Foundation
 
 enum InferenceWork: String, Codable, Sendable { case live, file, notes }
 enum InferenceRuntime: String, Codable, Sendable { case sherpa, coreML, whisper, llama, crisp, managed }
-enum ExecutionDevice: String, Codable, Sendable { case cpu, metal, neuralAndCPU, all, coreMLProvider, managed }
+enum ExecutionDevice: String, Codable, Sendable { case cpu, metal, neuralAndCPU, gpuAndCPU, all, coreMLProvider, managed }
 enum InferenceMode: String, Sendable { case legacy, observe, automatic }
 
 struct ResourceSnapshot: Sendable {
@@ -44,11 +44,13 @@ enum InferencePolicy {
             let cpu = ExecutionPlan(device: .cpu, threads: 0)
             // Background GPU access is never implied by a foreground session.
             guard h.active, !h.memoryPressure, !h.critical else { return [cpu] }
-            if h.neural && !h.hot { return [ExecutionPlan(device: .neuralAndCPU, threads: 0), cpu] }
+            var options: [ExecutionPlan] = []
+            if h.neural && !h.hot { options.append(ExecutionPlan(device: .neuralAndCPU, threads: 0)) }
             if mode == .automatic, h.metal, !h.constrained, work == .file {
-                return [ExecutionPlan(device: .all, threads: 0), cpu]
+                options.append(ExecutionPlan(device: .all, threads: 0))
+                options.append(ExecutionPlan(device: .gpuAndCPU, threads: 0))
             }
-            return [cpu]
+            return options + [cpu]
         }
         if mode != .automatic {
             return runtime == .whisper && h.desktop && h.metal ?
@@ -113,7 +115,18 @@ struct Calibration: Codable, Sendable {
         timings[k] = Array(((timings[k] ?? []) + [seconds]).suffix(5))
     }
 
-    func winner(among plans: [ExecutionPlan]) -> ExecutionPlan? {
+    // Real jobs contribute only aggregate seconds per second of audio.
+    // Never promote an unvalidated plan based on a fast or silent user file.
+    private var sustainedCosts: [String: [Double]]? = nil
+    mutating func observe(_ plan: ExecutionPlan, elapsed: Double, audio: Double) {
+        guard audio >= 60, elapsed > 0, elapsed.isFinite, audio.isFinite else { return }
+        let k = key(plan)
+        if sustainedCosts == nil { sustainedCosts = [:] }
+        let samples = sustainedCosts?[k] ?? []
+        sustainedCosts?[k] = Array((samples + [elapsed / audio]).suffix(7))
+    }
+
+    func winner(among plans: [ExecutionPlan], sustained: Bool = false) -> ExecutionPlan? {
         guard let first = plans.first else { return nil }
         func median(_ plan: ExecutionPlan) -> Double? {
             let values = (timings[key(plan)] ?? []).sorted()
@@ -123,7 +136,7 @@ struct Calibration: Codable, Sendable {
         var winner = first, fastest = reference
         for plan in plans.dropFirst() {
             // A faster steady state must not hide a costly first load on short files.
-            if let cold, let baseline = cold[key(first)] {
+            if !sustained, let cold, let baseline = cold[key(first)] {
                 guard let candidate = cold[key(plan)], candidate <= baseline * 1.10 else { continue }
             }
             if let measured = median(plan), measured <= reference * 0.90, measured < fastest {
@@ -131,6 +144,32 @@ struct Calibration: Codable, Sendable {
                 fastest = measured
             }
         }
+        if sustained, winner != first, let costs = sustainedCosts {
+            let base = (costs[key(first)] ?? []).sorted()
+            let selected = (costs[key(winner)] ?? []).sorted()
+            if base.count >= 3, selected.count >= 3,
+               selected[selected.count / 2] >= base[base.count / 2] { return first }
+        }
         return winner
     }
+}
+
+/// Scale only independent file windows. Keep alignment overlap and model
+/// context limits unchanged. Shorter windows limit work lost on interruption.
+enum WorkloadBudget {
+    static var constrained: Bool {
+        #if os(iOS) || os(macOS)
+        let p = ProcessInfo.processInfo
+        return p.isLowPowerModeEnabled || p.thermalState.rawValue >= 2
+        #else
+        return false
+        #endif
+    }
+
+    static func window(_ maximumSeconds: Int64, underPressure: Bool = constrained) -> Int64 {
+        min(maximumSeconds, underPressure ? 8 : maximumSeconds) * 16000
+    }
+
+    static var liveDelay: Double { constrained ? 0.15 : 0.075 }
+    static var previewDelay: Duration { .milliseconds(constrained ? 250 : 100) }
 }

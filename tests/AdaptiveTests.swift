@@ -50,6 +50,43 @@ struct AdaptiveTests {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
+        let pipe = SpeechPipe()
+        let producer = Task {
+            for i in 0..<85 { try await pipe.append(Array(repeating: Float(i), count: 16000)) }
+            await pipe.finish()
+        }
+        let first = try await pipe.read(from: 0, count: 30 * 16000)
+        precondition(first.total == nil && first.samples.last == 29)
+        let replay = try await pipe.read(from: 0, count: 30 * 16000)
+        precondition(replay.samples == first.samples)
+        let second = try await pipe.read(from: 28 * 16000, count: 30 * 16000)
+        precondition(second.samples.first == 28 && second.samples.last == 57)
+        let tail = try await pipe.read(from: 56 * 16000, count: 30 * 16000)
+        precondition(tail.total == 85 * 16000 && tail.samples.last == 84)
+        try await producer.value
+        let stalled = SpeechPipe()
+        let waiting = Task { try await stalled.read(from: 0, count: 1000) }
+        await stalled.finish(CancellationError())
+        do { _ = try await waiting.value; preconditionFailure() } catch is CancellationError {}
+        var quiet = [Float](repeating: 0, count: 48000)
+        precondition(SpeechActivity.range(quiet).isEmpty)
+        quiet[24000] = 0.00003
+        precondition(SpeechActivity.range(quiet) == 20000..<28001)
+        print("PASS bounded PCM overlap, retry, final tail, cancellation and quiet speech")
+
+        let url = dir.appendingPathComponent("provisional")
+        let initial = FileTranscriptionCheckpoint(model: .speech, nextSample: 0, totalSamples: 101, cues: [], inputRevision: "clip")
+        var fileProgress = FileTranscriptionProgress(initial)
+        let earlyWriter = try FileCheckpointStore.Writer(url, resume: initial, segmented: true)
+        fileProgress.updateLength(101, provisional: true)
+        try fileProgress.commit([], through: 100, writer: earlyWriter)
+        let partial = try FileCheckpointStore.load(url, model: .speech)!
+        precondition(partial.provisional == true && partial.nextSample < partial.totalSamples)
+        fileProgress.updateLength(152, provisional: false)
+        try fileProgress.commit([], through: 152, writer: earlyWriter)
+        let complete = try FileCheckpointStore.load(url, model: .speech)!
+        precondition(complete.provisional == nil && complete.nextSample == 152 && complete.totalSamples == 152)
+        print("PASS provisional checkpoints never report EOF and accept measured length")
         let commit = ArchiveCommit()
         let archive = dir.appendingPathComponent("archive.json")
         try await commit.save(archive, snapshot: { [1] }, current: { true })
@@ -264,6 +301,14 @@ struct AdaptiveTests {
         profile.recordCold(2, for: candidates[0])
         profile.recordCold(5, for: candidates[1])
         precondition(profile.winner(among: candidates) == candidates[0])
+        precondition(profile.winner(among: candidates, sustained: true) == candidates[1])
+        for _ in 1...3 {
+            profile.observe(candidates[0], elapsed: 8, audio: 60)
+            profile.observe(candidates[1], elapsed: 10, audio: 60)
+        }
+        precondition(profile.winner(among: candidates, sustained: true) == candidates[0])
+        precondition(WorkloadBudget.window(15, underPressure: true) == 128000)
+        precondition(WorkloadBudget.window(15, underPressure: false) == 240000)
         profile.recordCold(1.8, for: candidates[1])
         precondition(profile.winner(among: candidates) == candidates[1])
         print("PASS device selection, mode, pressure, memory floor, calibration and legal fallback")

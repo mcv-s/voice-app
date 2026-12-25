@@ -39,7 +39,7 @@ actor FileTranscriber {
         let input = "\(attributes.fileSize ?? -1)|\(modified)|" + receipt
         let revision = Data(SHA256.hash(data: Data(input.utf8))).base64EncodedString()
         try previous?.validate(revision: revision)
-        if let previous, previous.inputRevision != nil, previous.nextSample == previous.totalSamples {
+        if let previous, previous.inputRevision != nil, previous.provisional != true, previous.nextSample == previous.totalSamples {
             // A retry of the final archive must not require the model, permission
             // prompts, or a fresh normalized cache. Preserve silent media tails.
             let media = try? await AVURLAsset(url: source).load(.duration).seconds
@@ -75,11 +75,18 @@ actor FileTranscriber {
            cached < changed {
             try FileManager.default.removeItem(at: normalized)
         }
-        if directAudio == nil, !FileManager.default.fileExists(atPath: normalized.path) {
+        let mediaDuration: Double? = directAudio == nil ? try? await AVURLAsset(url: source).load(.duration).seconds : nil
+        let seconds = mediaDuration.flatMap { $0.isFinite && $0 > 0 && $0 < 1e10 ? $0 : nil } ?? 0
+        let segmented = !ProcessInfo.processInfo.arguments.contains("--single-file-checkpoints")
+        let missing = directAudio == nil && !FileManager.default.fileExists(atPath: normalized.path)
+        let canStream = missing && segmented && checkpointURL != nil && previous == nil &&
+            seconds > 0 && !ProcessInfo.processInfo.arguments.contains("--serial-audio")
+        let pipe = canStream ? SpeechPipe() : nil
+        let decode: @Sendable () async throws -> Void = {
             let staging = normalized.deletingPathExtension().appendingPathExtension("preparing.caf")
             try? FileManager.default.removeItem(at: staging)
             defer { try? FileManager.default.removeItem(at: staging) }
-            try await normalize(source, to: staging)
+            try await Self.normalize(source, to: staging, pipe: pipe)
             try Task.checkCancellation()
             #if os(iOS)
             if normalizedCache != nil {
@@ -93,34 +100,71 @@ actor FileTranscriber {
             values.isExcludedFromBackup = true
             try? cache.setResourceValues(values)
         }
+        if let pipe {
+            let audio = WindowAudio(pipe: pipe, estimate: max(1, Int64((seconds * 16000).rounded())))
+            let producer = Task.detached(priority: .userInitiated) {
+                do { try await decode(); await pipe.finish() }
+                catch { await pipe.finish(error); throw error }
+            }
+            return try await withTaskCancellationHandler {
+                do {
+                    var result = try await process(audio, model: model, checkpointURL: checkpointURL,
+                        previous: previous, revision: revision, segmented: segmented, duration: seconds, began: began, update: update)
+                    try await producer.value
+                    result.duration = max(seconds, Double(audio.length) / 16000)
+                    return result
+                } catch {
+                    producer.cancel()
+                    await pipe.finish(CancellationError())
+                    _ = await producer.result
+                    throw error
+                }
+            } onCancel: {
+                producer.cancel()
+                Task { await pipe.finish(CancellationError()) }
+            }
+        }
+        if missing { try await decode() }
         try Task.checkCancellation()
-        let audio = try directAudio ?? AVAudioFile(forReading: normalized)
-        let mediaDuration: Double?
-        if directAudio == nil { mediaDuration = try? await AVURLAsset(url: source).load(.duration).seconds }
-        else { mediaDuration = nil }
-        let duration = max(Double(audio.length) / 16000, mediaDuration.flatMap { $0.isFinite ? $0 : nil } ?? 0)
+        let audio = try WindowAudio(file: directAudio ?? AVAudioFile(forReading: normalized))
+        return try await process(audio, model: model, checkpointURL: checkpointURL, previous: previous,
+            revision: revision, segmented: segmented, duration: max(seconds, Double(audio.length) / 16000),
+            began: began, update: update)
+    }
+
+    private func process(_ audio: WindowAudio, model: CaptionModel, checkpointURL: URL?,
+                         previous: FileTranscriptionCheckpoint?, revision: String, segmented: Bool,
+                         duration: Double, began: Double,
+                         update: @escaping @Sendable (Double, PreviewDelta) async -> Void) async throws -> FileTranscription {
         guard audio.length > 0 else { throw CaptionError.message("This file has no playable audio.") }
-        let resume = previous ?? FileTranscriptionCheckpoint(model: model, nextSample: 0, totalSamples: audio.length, cues: [], inputRevision: revision)
+        var resume = previous ?? FileTranscriptionCheckpoint(model: model, nextSample: 0, totalSamples: audio.length, cues: [], inputRevision: revision)
+        if resume.provisional == true {
+            guard resume.nextSample < audio.length else { throw CaptionError.message("The decoded media is incomplete.") }
+            resume.totalSamples = audio.length
+            resume.provisional = nil
+        }
         guard resume.totalSamples == audio.length else { throw CaptionError.message("The saved audio changed. Choose the model again to start a new pass.") }
-        let segmented = !ProcessInfo.processInfo.arguments.contains("--single-file-checkpoints")
         let writer = try FileCheckpointStore.Writer(checkpointURL, resume: resume, segmented: segmented)
         let progress = FileTranscriptionProgress(resume)
         await update(min(0.98, resume.fraction), .resume(resume.cues.map(\.text)))
         try Task.checkCancellation()
 
-        if resume.nextSample == audio.length { return progress.result(duration: duration) }
+        if !audio.provisional && resume.nextSample == audio.length { return progress.result(duration: duration) }
         try await RuntimeSelection.awaitBatchCapacity()
         let permit = AcceleratorPermit()
         let hardware = await HardwareMonitor.snapshot()
         let coordinator = InferenceCoordinator.shared
-        let plan = await coordinator.select(model, on: hardware)
+        let plan = await coordinator.select(model, on: hardware, duration: duration)
         if let forced = RuntimeSelection.calibration, forced != plan { throw CancellationError() }
-        if loadedPlan != plan { releaseModel() }
+        if loadedPlan != plan || hardware.memoryPressure { releaseModel() }
         if cached == nil, !InferencePolicy.admits(bytes: model.spec?.bytes ?? 0, available: hardware.availableBytes) {
             throw CaptionError.message("Not enough available memory to load this transcription model. Retry after freeing memory.")
         }
         loadedPlan = plan
         let started = ProcessInfo.processInfo.systemUptime
+        defer {
+            if WorkloadBudget.constrained || permit.invalid { releaseModel() }
+        }
         let warm = cached != nil
         var retried = false
         defer {
@@ -130,12 +174,20 @@ actor FileTranscriber {
             }
         }
         do {
-            return try await RuntimeSelection.$plan.withValue(plan) {
+            let result = try await RuntimeSelection.$plan.withValue(plan) {
                 try await RuntimeSelection.$permit.withValue(permit) {
-                    try await self.decode(audio, normalized: normalized, duration: duration, model: model,
+                    try await self.decode(audio, duration: duration, model: model,
                                           progress: progress, writer: writer, update: update)
                 }
             }
+            if RuntimeSelection.calibration == nil, resume.nextSample == 0 {
+                let current = await HardwareMonitor.snapshot()
+                if !current.constrained && !permit.invalid {
+                    await coordinator.observe(model, plan: plan, hardware: hardware,
+                        elapsed: ProcessInfo.processInfo.systemUptime - started, audio: duration)
+                }
+            }
+            return result
         } catch is RetryOnCPU {
             try Task.checkCancellation()
             releaseModel()
@@ -155,13 +207,13 @@ actor FileTranscriber {
             await update(min(0.98, saved.fraction), .resume(saved.cues.map(\.text)))
             loadedPlan = plan.cpuFallback
             return try await RuntimeSelection.$plan.withValue(plan.cpuFallback) {
-                try await self.decode(audio, normalized: normalized, duration: duration, model: model,
+                try await self.decode(audio, duration: duration, model: model,
                                       progress: FileTranscriptionProgress(saved), writer: writer, update: update)
             }
         }
     }
 
-    private func decode(_ audio: AVAudioFile, normalized: URL, duration: Double, model: CaptionModel,
+    private func decode(_ audio: WindowAudio, duration: Double, model: CaptionModel,
                         progress: FileTranscriptionProgress, writer: FileCheckpointStore.Writer,
                         update: @escaping @Sendable (Double, PreviewDelta) async -> Void) async throws -> FileTranscription {
         try Task.checkCancellation()
@@ -182,7 +234,7 @@ actor FileTranscriber {
                 refiner = TranscriptRefiner()
                 if reusesModels { cached = (model, .whisper(refiner)) }
             }
-            var result = try await refiner.transcribeFile(audio: normalized, model: ModelCatalog.file(model, role: "model"),
+            var result = try await refiner.transcribeFile(audio: audio, model: ModelCatalog.file(model, role: "model"),
                                                          progress: progress, writer: writer, update: update)
             result.duration = max(duration, result.duration)
             return result
@@ -193,34 +245,27 @@ actor FileTranscriber {
         return try await transcribeOffline(audio, duration: duration, model: model, progress: progress, writer: writer, update: update)
     }
 
-    private func transcribeGGUF(_ audio: AVAudioFile, duration: Double, model: CaptionModel,
+    private func transcribeGGUF(_ audio: WindowAudio, duration: Double, model: CaptionModel,
                                 progress: FileTranscriptionProgress, writer: FileCheckpointStore.Writer,
                                 update: @Sendable (Double, PreviewDelta) async -> Void) async throws -> FileTranscription {
         let recognizer = try GGUFSpeechRecognizer(modelURL: ModelCatalog.file(model, role: "model"))
         let context: Int64 = 8000
-        let buffer = try Self.buffer(for: audio, capacity: 16000)
         var progress = progress
         var useOverlap = true
         while progress.state.nextSample < audio.length {
             try await RuntimeSelection.atBoundary()
             let start = progress.state.nextSample
-            let end = min(audio.length, start + 16000 * 14)
+            let span = WorkloadBudget.window(14)
             let readStart = useOverlap ? max(0, start - context) : start
-            let readEnd = useOverlap ? min(audio.length, end + context) : end
-            audio.framePosition = readStart
-            let count = Int(readEnd - readStart)
-            var samples: [Float] = []
-            samples.reserveCapacity(count)
-            while samples.count < count {
-                try Task.checkCancellation()
-                let frames = AVAudioFrameCount(min(Int(buffer.frameCapacity), count - samples.count))
-                try audio.read(into: buffer, frameCount: frames)
-                guard let channel = buffer.floatChannelData?[0], buffer.frameLength > 0 else { break }
-                samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
-            }
-            let decodedEnd = readStart + Int64(samples.count)
-            guard decodedEnd >= end || end == audio.length && decodedEnd > start else {
-                throw CaptionError.message("Couldn't read the speech window.")
+            let samples = try await audio.read(from: readStart, count: start - readStart + span + (useOverlap ? context : 0))
+            progress.updateLength(audio.length, provisional: audio.provisional)
+            let end = min(audio.length, start + span)
+            let readEnd = readStart + Int64(samples.count)
+            let decodedEnd = readEnd
+            if SpeechActivity.range(samples).isEmpty {
+                try progress.commit([], through: end, writer: writer)
+                await update(min(0.98, progress.state.fraction), .commit([]))
+                continue
             }
             let windowStart = Double(start) / 16000
             let windowEnd = Double(min(end, decodedEnd)) / 16000
@@ -252,7 +297,7 @@ actor FileTranscriber {
         return progress.result(duration: duration)
     }
 
-    private func transcribeStreaming(_ audio: AVAudioFile, duration: Double, model: CaptionModel,
+    private func transcribeStreaming(_ audio: WindowAudio, duration: Double, model: CaptionModel,
                                      progress: FileTranscriptionProgress, writer: FileCheckpointStore.Writer,
                                      update: @Sendable (Double, PreviewDelta) async -> Void) async throws -> FileTranscription {
         // These Sherpa engines already support a fresh stream on the same weights.
@@ -262,50 +307,58 @@ actor FileTranscriber {
         if case .streaming(let engine)? = cached?.engine { loaded = engine }
         else { loaded = nil }
         let engine = loaded ?? CaptionEngine()
-        if keepLoaded, loaded == nil { cached = (model, .streaming(engine)) }
-        let start = Double(progress.state.nextSample) / 16000
+
         do {
-            if loaded != nil { try await engine.beginFileWindow(at: start) }
-            else { try await engine.start(model: model, at: start) }
-            let buffer = try Self.buffer(for: audio, capacity: 16000)
+            var started = loaded != nil
             let clock = ContinuousClock()
             var sentText = !progress.text.isEmpty
             var lastReport = clock.now
             var progress = progress
-            audio.framePosition = progress.state.nextSample
-            while audio.framePosition < audio.length {
+            while progress.state.nextSample < audio.length {
                 try Task.checkCancellation()
                 try await RuntimeSelection.atBoundary()
-                let end = min(audio.length, audio.framePosition + 16000 * 10)
+                let start = progress.state.nextSample
+                let block = try await audio.read(from: start, count: WorkloadBudget.window(10))
+                progress.updateLength(audio.length, provisional: audio.provisional)
+                let end = start + Int64(block.count)
+                let range = SpeechActivity.range(block)
+                if range.isEmpty {
+                    try progress.commit([], through: end, writer: writer)
+                    await update(min(0.98, progress.state.fraction), .commit([]))
+                    continue
+                }
+                let offset = Double(start + Int64(range.lowerBound)) / 16000
+                if started { try await engine.beginFileWindow(at: offset) }
+                else {
+                    try await engine.start(model: model, at: offset)
+                    started = true
+                    if keepLoaded { cached = (model, .streaming(engine)) }
+                }
                 var previousPartial = ""
-                while audio.framePosition < end {
+                for index in stride(from: range.lowerBound, to: range.upperBound, by: 16000) {
                     try Task.checkCancellation()
-                    let samples = try Self.read(audio, into: buffer, count: min(16000, end - audio.framePosition))
-                    let result = try await engine.accept(samples)
+                    let last = min(index + 16000, range.upperBound)
+                    let result = try await engine.accept(Array(block[index..<last]))
                     // Bound the rate of full transcript snapshots and MainActor hops.
                     let now = clock.now
-                    if (!sentText && !result.text.isEmpty) || (result.text != previousPartial && lastReport.duration(to: now) >= .milliseconds(100))
+                    if (!sentText && !result.text.isEmpty) || (result.text != previousPartial && lastReport.duration(to: now) >= WorkloadBudget.previewDelay)
                         || lastReport.duration(to: now) >= .seconds(1) {
                         lastReport = now
                         previousPartial = result.text
                         if !result.text.isEmpty { sentText = true }
-                        await update(min(0.98, Double(audio.framePosition) / Double(audio.length)), .draft(result.text))
+                        await update(min(0.98, Double(start + Int64(last)) / Double(audio.length)), .draft(result.text))
                     }
                 }
                 try Task.checkCancellation()
                 let result = try await engine.accept([], final: true)
                 try Task.checkCancellation()
                 let cues = result.lines.filter { !$0.text.isEmpty }.map { line in
-                    TranscriptCue(start: line.start, end: min(duration, max(line.start + 0.001, line.end)),
+                    TranscriptCue(start: line.start, end: min(max(duration, Double(end) / 16000), max(line.start + 0.001, line.end)),
                                   text: model.usesSentenceCase ? CaptionFormatter.sentenceCase(line.text) : line.text, speaker: line.speaker)
                 }
-                try progress.commit(cues, through: audio.framePosition, writer: writer)
+                try progress.commit(cues, through: end, writer: writer)
                 lastReport = clock.now
                 await update(min(0.98, progress.state.fraction), .commit(cues.map(\.text)))
-                if audio.framePosition < audio.length {
-                    try Task.checkCancellation()
-                    try await engine.beginFileWindow(at: Double(audio.framePosition) / 16000)
-                }
             }
             if !keepLoaded { await engine.cancel() }
             return progress.result(duration: duration)
@@ -316,7 +369,7 @@ actor FileTranscriber {
         }
     }
 
-    private func transcribeOffline(_ audio: AVAudioFile, duration: Double, model: CaptionModel,
+    private func transcribeOffline(_ audio: WindowAudio, duration: Double, model: CaptionModel,
                                    progress: FileTranscriptionProgress, writer: FileCheckpointStore.Writer,
                                    update: @Sendable (Double, PreviewDelta) async -> Void) async throws -> FileTranscription {
         let decoder: OfflineRecognizer
@@ -326,18 +379,19 @@ actor FileTranscriber {
             decoder = OfflineRecognizer()
             if reusesModels { cached = (model, .offline(decoder)) }
         }
-        let buffer = try Self.buffer(for: audio, capacity: 16000 * 15)
         var prepared = false
         var progress = progress
-        audio.framePosition = progress.state.nextSample
-        while audio.framePosition < audio.length {
+        while progress.state.nextSample < audio.length {
             try Task.checkCancellation()
             try await RuntimeSelection.atBoundary()
-            let start = Double(audio.framePosition) / 16000
-            let count = min(16000 * 15, audio.length - audio.framePosition)
-            let samples = try Self.read(audio, into: buffer, count: count)
+            let first = progress.state.nextSample
+            let block = try await audio.read(from: first, count: WorkloadBudget.window(15))
+            progress.updateLength(audio.length, provisional: audio.provisional)
+            let range = SpeechActivity.range(block)
+            let start = Double(first + Int64(range.lowerBound)) / 16000
             var cues: [TranscriptCue] = []
-            if samples.contains(where: { $0 != 0 }) {
+            if !range.isEmpty {
+                let samples = range == block.indices ? block : Array(block[range])
                 if !prepared {
                     try await decoder.prepareBuffered(model: model)
                     prepared = true
@@ -345,11 +399,11 @@ actor FileTranscriber {
                 let decoded = try await decoder.decodeWindow(samples, model: model)
                 let text = TranscriptJoiner.join([decoded])
                 if !text.isEmpty {
-                    cues.append(TranscriptCue(start: start, end: Double(audio.framePosition) / 16000, text: text))
+                    cues.append(TranscriptCue(start: start, end: Double(first + Int64(range.upperBound)) / 16000, text: text))
                 }
             }
             try Task.checkCancellation()
-            try progress.commit(cues, through: audio.framePosition, writer: writer)
+            try progress.commit(cues, through: first + Int64(block.count), writer: writer)
             await update(min(0.98, progress.state.fraction), .commit(cues.map(\.text)))
         }
         return progress.result(duration: duration)
@@ -363,13 +417,6 @@ actor FileTranscriber {
               audio.processingFormat.channelCount == 1, audio.processingFormat.sampleRate == 16000,
               !audio.processingFormat.isInterleaved else { return nil }
         return audio
-    }
-
-    private static func buffer(for audio: AVAudioFile, capacity: AVAudioFrameCount) throws -> AVAudioPCMBuffer {
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: audio.processingFormat, frameCapacity: capacity) else {
-            throw CaptionError.message("Couldn't allocate a speech window.")
-        }
-        return buffer
     }
 
     static func read(_ audio: AVAudioFile, into buffer: AVAudioPCMBuffer, count: Int64) throws -> [Float] {
@@ -387,7 +434,7 @@ actor FileTranscriber {
         return samples
     }
 
-    private func normalize(_ source: URL, to destination: URL) async throws {
+    private static func normalize(_ source: URL, to destination: URL, pipe: SpeechPipe?) async throws {
         let asset = AVURLAsset(url: source)
         let tracks: [AVAssetTrack]
         do { tracks = try await asset.loadTracks(withMediaType: .audio) }
@@ -410,6 +457,22 @@ actor FileTranscriber {
         defer { reader.cancelReading() }
         let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)!
         let file = try AVAudioFile(forWriting: destination, settings: format.settings)
+        // Coalesce small codec packets before crossing the actor boundary.
+        var pending: [Float] = []
+        func write(_ buffer: AVAudioPCMBuffer) async throws {
+            try file.write(from: buffer)
+            guard let pipe, let channel = buffer.floatChannelData?[0] else { return }
+            var offset = 0
+            while offset < Int(buffer.frameLength) {
+                let amount = min(16000 - pending.count, Int(buffer.frameLength) - offset)
+                pending.append(contentsOf: UnsafeBufferPointer(start: channel + offset, count: amount))
+                offset += amount
+                if pending.count == 16000 {
+                    try await pipe.append(pending)
+                    pending = []
+                }
+            }
+        }
         var audioBuffer: AVAudioPCMBuffer?
         var silenceBuffer: AVAudioPCMBuffer?
         while true {
@@ -438,7 +501,7 @@ actor FileTranscriber {
                     try Task.checkCancellation()
                     let frames = AVAudioFrameCount(min(32000, remaining))
                     silence.frameLength = frames
-                    try file.write(from: silence); remaining -= Int64(frames)
+                    try await write(silence); remaining -= Int64(frames)
                 }
             }
             let skip = target < file.length - 2 ? min(count, Int(file.length - target)) : 0
@@ -454,9 +517,54 @@ actor FileTranscriber {
             let status = CMBlockBufferCopyDataBytes(block, atOffset: skip * MemoryLayout<Float>.size,
                                                     dataLength: Int(copied) * MemoryLayout<Float>.size, destination: channel)
             guard status == kCMBlockBufferNoErr else { throw CaptionError.message("Couldn't decode this audio track.") }
-            try file.write(from: buffer)
+            try await write(buffer)
         }
         try Task.checkCancellation()
-        if reader.status == .failed { throw reader.error ?? CaptionError.message("The media file couldn't be decoded.") }
+        if let pipe, !pending.isEmpty { try await pipe.append(pending) }
+        if reader.status != .completed { throw reader.error ?? CaptionError.message("The media file couldn't be decoded.") }
+    }
+}
+
+/// A single consumer reads either a completed cache or a bounded in-flight
+/// decode. The producer only touches SpeechPipe, never this cursor.
+final class WindowAudio {
+    private let file: AVAudioFile?
+    private let pipe: SpeechPipe?
+    private var buffer: AVAudioPCMBuffer?
+    private(set) var length: Int64
+    private(set) var provisional: Bool
+
+    init(file: AVAudioFile) {
+        self.file = file
+        pipe = nil
+        length = file.length
+        provisional = false
+    }
+
+    init(pipe: SpeechPipe, estimate: Int64) {
+        self.pipe = pipe
+        file = nil
+        length = estimate
+        provisional = true
+    }
+
+    func read(from first: Int64, count: Int64) async throws -> [Float] {
+        if let pipe {
+            let block = try await pipe.read(from: first, count: count)
+            if let total = block.total {
+                length = total
+                provisional = false
+            } else {
+                length = max(length, first + count + 1)
+            }
+            return block.samples
+        }
+        guard let file else { throw CaptionError.message("Audio is unavailable.") }
+        if buffer == nil {
+            buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 32000)
+        }
+        guard let buffer else { throw CaptionError.message("Couldn't allocate an audio buffer.") }
+        if file.framePosition != first { file.framePosition = first }
+        return try FileTranscriber.read(file, into: buffer, count: min(count, length - first))
     }
 }

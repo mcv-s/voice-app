@@ -59,3 +59,5 @@ EXPORTS
         -install_name @rpath/Moonshine.framework/Versions/A/Moonshine -lc++ -framework Foundation -framework Accelerate \
         -o "$version/Moonshine"
 fi
+
+python3 scripts/probe-ort.py macosx

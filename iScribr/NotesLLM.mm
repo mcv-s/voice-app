@@ -33,6 +33,9 @@ static VoiceNotesModel *createImpl(const char *path, int threads, int batchThrea
     notes->model = llama_model_load_from_file(path, mp);
     if (!notes->model) { return nullptr; }
     auto cp = llama_context_default_params(); cp.n_ctx = 2048; cp.n_batch = 256;
+    // Keep CPU retries free of GPU work, including KV cache and attention.
+    cp.offload_kqv = gpuLayers != 0;
+    cp.op_offload = gpuLayers != 0;
     cp.n_threads = threads; cp.n_threads_batch = batchThreads;
     notes->context = llama_init_from_model(notes->model, cp);
     notes->vocab = llama_model_get_vocab(notes->model);

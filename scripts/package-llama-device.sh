@@ -8,12 +8,14 @@ xcrun --sdk iphoneos clang -dynamiclib -target arm64-apple-ios16.4 -isysroot "$(
     -Wl,-force_load,"$build_dir/ggml/src/libggml.a" \
     -Wl,-force_load,"$build_dir/ggml/src/libggml-base.a" \
     -Wl,-force_load,"$build_dir/ggml/src/libggml-cpu.a" \
+    -Wl,-force_load,"$build_dir/ggml/src/ggml-metal/libggml-metal.a" \
+    -framework Metal -framework MetalKit \
     -Wl,-dead_strip -Wl,-exported_symbols_list,"$PWD/build/llama-simulator-exports.txt" \
     -install_name @rpath/llama.framework/llama -lc++ -framework Foundation -framework Accelerate \
     -o build/llama-device.dylib
 xcrun strip -S build/llama-device.dylib
 cp build/llama-device.dylib "$framework/llama"
-# CPU builds do not need the original GPU shader payload.
+# The pinned Metal backend embeds its source. Discard unrelated prebuilt shaders.
 find "$framework" -name '*.metallib' -delete
 rm -rf "$framework/_CodeSignature"
 

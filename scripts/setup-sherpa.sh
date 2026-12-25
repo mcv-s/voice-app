@@ -27,3 +27,5 @@ cp "$model_dir/decoder-epoch-99-avg-1-chunk-16-left-128.onnx" build/legacy-bundl
 cp "$model_dir/joiner-epoch-99-avg-1-chunk-16-left-128.int8.onnx" build/legacy-bundled-zipformer/joiner.int8.onnx
 cp "$model_dir/tokens.txt" build/legacy-bundled-zipformer/tokens.txt
 echo 'Native frameworks ready. Choose and download a model in app setup.'
+
+python3 scripts/probe-ort.py ios

@@ -83,7 +83,7 @@ actor LiveCaptionSession {
         guard change.visible else { return }
         if change.text { scrollVersion &+= 1 }
         skipped = skipped || result.lines.contains { $0.id.hasPrefix("catchup-") }
-        let wait = 0.075 - (ProcessInfo.processInfo.systemUptime - lastPublication)
+        let wait = WorkloadBudget.liveDelay - (ProcessInfo.processInfo.systemUptime - lastPublication)
         if wait <= 0 || result.lines.contains(where: { $0.complete }) { publish() }
         else if delayed == nil {
             delayed = Task {

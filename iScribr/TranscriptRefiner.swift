@@ -182,11 +182,11 @@ actor TranscriptRefiner {
 
 extension TranscriptRefiner {
     /// File transcription retains Whisper's native segment timestamps for review and captions.
-    func transcribeFile(audio url: URL, model: URL, progress: FileTranscriptionProgress, writer: FileCheckpointStore.Writer,
+    func transcribeFile(audio: WindowAudio, model: URL, progress: FileTranscriptionProgress, writer: FileCheckpointStore.Writer,
                         update: @escaping @Sendable (Double, PreviewDelta) async -> Void) async throws -> FileTranscription {
         let cancellation = WhisperFileCancellation()
         return try await withTaskCancellationHandler {
-            try await transcribeFile(audio: url, model: model, progress: progress, writer: writer, cancellation: cancellation, update: update)
+            try await transcribeFile(audio: audio, model: model, progress: progress, writer: writer, cancellation: cancellation, update: update)
         } onCancel: { cancellation.cancel() }
     }
 
@@ -220,7 +220,7 @@ extension TranscriptRefiner {
         return context
     }
 
-    private func transcribeFile(audio url: URL, model: URL, progress: FileTranscriptionProgress,
+    private func transcribeFile(audio: WindowAudio, model: URL, progress: FileTranscriptionProgress,
                                 writer: FileCheckpointStore.Writer, cancellation: WhisperFileCancellation,
                                 update: @escaping @Sendable (Double, PreviewDelta) async -> Void) async throws -> FileTranscription {
         let context = try alignedContext(for: model, captionModel: progress.state.model)
@@ -230,11 +230,6 @@ extension TranscriptRefiner {
             throw CaptionError.message("Couldn't prepare Whisper for subtitle alignment.")
         }
         defer { whisper_free_state(decodeState) }
-        let audio = try AVAudioFile(forReading: url)
-        let duration = Double(audio.length) / 16000
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: audio.processingFormat, frameCapacity: 16000 * 30) else {
-            throw CaptionError.message("Couldn't allocate a Whisper audio window.")
-        }
         var progress = progress
         var language = progress.state.detectedLanguage ?? (whisper_is_multilingual(context) == 0 ? "en" : "auto")
         // Decode up to 30 seconds with context on both sides, committing only the
@@ -242,10 +237,11 @@ extension TranscriptRefiner {
         while progress.state.nextSample < audio.length {
             try Task.checkCancellation()
             try await RuntimeSelection.atBoundary()
-            let first = progress.state.nextSample, boundary = min(audio.length, first + 16000 * 26)
-            let decodeStart = max(0, first - 16000 * 2), decodeEnd = min(audio.length, boundary + 16000 * 2)
-            audio.framePosition = decodeStart
-            let samples = try FileTranscriber.read(audio, into: buffer, count: decodeEnd - decodeStart)
+            let first = progress.state.nextSample
+            let decodeStart = max(0, first - 16000 * 2)
+            let samples = try await audio.read(from: decodeStart, count: first - decodeStart + 16000 * 28)
+            progress.updateLength(audio.length, provisional: audio.provisional)
+            let boundary = min(audio.length, first + 16000 * 26)
             var committedBoundary = boundary
             let speechRegions = SubtitleAlignment.speechRegions(samples)
             var cues: [TranscriptCue] = []
@@ -307,7 +303,7 @@ extension TranscriptRefiner {
             await update(min(0.98, progress.state.fraction), .commit(cues.map(\.text)))
         }
         try Task.checkCancellation()
-        return progress.result(duration: duration)
+        return progress.result(duration: Double(audio.length) / 16000)
     }
 
 }

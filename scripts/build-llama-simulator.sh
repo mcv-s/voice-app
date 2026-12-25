@@ -18,6 +18,8 @@ for slice in simulator-arm64 simulator-x86_64 device-arm64; do
     sdk=iphonesimulator
     if [[ "$slice" == device-* ]]; then sdk=iphoneos; fi
     # macOS Bash 3.2 treats empty arrays as unset under nounset.
+    metal=OFF
+    if [[ "$slice" == device-arm64 ]]; then metal=ON; fi
     cpu_options=(-DGGML_NATIVE=OFF)
     if [ "$arch" = arm64 ]; then cpu_options+=(-DGGML_CPU_ARM_ARCH=armv8.2-a); fi
     build/tools/bin/cmake -S build/llama-source -B "build/llama-$slice" -G Ninja \
@@ -25,7 +27,7 @@ for slice in simulator-arm64 simulator-x86_64 device-arm64; do
         -DCMAKE_OSX_SYSROOT="$sdk" -DCMAKE_OSX_ARCHITECTURES="$arch" -DCMAKE_OSX_DEPLOYMENT_TARGET=16.4 \
         -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
         -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF \
-        -DLLAMA_BUILD_MTMD=OFF -DGGML_METAL=OFF -DGGML_BLAS=OFF -DGGML_OPENMP=OFF \
+        -DLLAMA_BUILD_MTMD=OFF -DGGML_METAL="$metal" -DGGML_METAL_EMBED_LIBRARY="$metal" -DGGML_BLAS=OFF -DGGML_OPENMP=OFF \
         "${cpu_options[@]}"
     build/tools/bin/cmake --build "build/llama-$slice" --target llama -j 6
 done
