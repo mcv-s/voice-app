@@ -28,6 +28,7 @@ extension VoiceStore {
                 if args.contains("--calibrate-files"), model != .apple {
                     let baseline = try await InferenceCalibration.compare(model, fixture: fixture)
                     report["warm_file_seconds"] = baseline.timings
+                    report["cold_file_seconds"] = baseline.cold ?? [:]
                 }
                 let file = try AVAudioFile(forReading: fixture)
                 let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length))!

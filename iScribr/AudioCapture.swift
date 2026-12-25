@@ -1,7 +1,7 @@
 import AVFoundation
 import Foundation
 
-struct LiveAudioSlice {
+struct LiveAudioSlice: Sendable {
     let samples: [Float]
     let startFrame: Int
     let skippedFrames: Int

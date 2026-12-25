@@ -17,7 +17,7 @@ for model in whisperTiny whisperSmall fastConformer moonshineTiny; do
 done
 cp build/fixtures/garden.wav "$test_root/streaming-fixture.wav"
 python3 tests/make-timing-fixture.py "$test_root"
-ISCRIBR_QA_DIRECTORY="$test_root" build/native-mac-qa/Build/Products/Debug/iScribr.app/Contents/MacOS/iScribr --mac-smoke-test --subtitle-quality-test > "$test_root/runtime.log" 2>&1 &
+ISCRIBR_QA_DIRECTORY="$test_root" build/native-mac-qa/Build/Products/Debug/iScribr.app/Contents/MacOS/iScribr --mac-smoke-test --subtitle-quality-test "$@" > "$test_root/runtime.log" 2>&1 &
 test_pid=$!
 trap 'kill -TERM "$test_pid" 2>/dev/null || true' EXIT
 python3 - "$test_root" <<'PY'

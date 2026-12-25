@@ -65,7 +65,7 @@ final class UploadQueue: ObservableObject {
                 for deleted in deletedBatches.flatMap({ $0 }) where !jobs.contains(where: { $0.id == deleted.id }) { removeWorkFiles(deleted.id) }
                 expireDeletedUploads()
             }
-        } catch { issue = "Couldn't restore the upload queue: " + error.localizedDescription }
+        } catch { completionCommit.protectUnreadableArchive(); issue = "Couldn't restore the upload queue: " + error.localizedDescription }
     }
     func requestImport(batch: Bool) { importRequest = UploadImportRequest(batch: batch) }
     func connect(to store: VoiceStore) {
@@ -122,7 +122,8 @@ final class UploadQueue: ObservableObject {
     }
     @discardableResult private func persist(notifyCloud: Bool = true, restoring: Set<UUID> = []) -> Bool {
         completionCommit.invalidate()
-        do { try FileManager.default.createDirectory(at: Self.directory, withIntermediateDirectories: true)
+        do { try completionCommit.requireWritable()
+            try FileManager.default.createDirectory(at: Self.directory, withIntermediateDirectories: true)
             try JSONEncoder().encode(UploadQueueArchive(jobs: jobs, deletedBatches: deletedBatches)).write(to: manifest, options: .atomic)
             if notifyCloud { cloud.update(jobs, deleted: deletedBatches.flatMap { $0 }, restoring: restoring) }
             return true
@@ -445,7 +446,10 @@ final class UploadQueue: ObservableObject {
                 do {
                     await worker.releaseModel(unless: next.model)
                     try Task.checkCancellation()
-                    if next.downloadSharedModel == true, next.model.canTranscribeFiles, !ModelCatalog.installed(next.model), let store = self.store {
+                    let saveOnly = await FileCheckpointStore.complete(self.checkpointURL(next.id), model: next.model)
+                    try Task.checkCancellation()
+                    guard token == self.generation, self.job(next.id)?.status == .transcribing else { break }
+                    if !saveOnly, next.downloadSharedModel == true, next.model.canTranscribeFiles, !ModelCatalog.installed(next.model), let store = self.store {
                         await worker.releaseModel()
                         if let index = self.jobs.firstIndex(where: { $0.id == next.id }) {
                             self.jobs[index].message = "Downloading " + next.model.title + "…"
@@ -453,12 +457,17 @@ final class UploadQueue: ObservableObject {
                         await store.models.install(next.model)
                         try Task.checkCancellation()
                     }
-                    guard next.model.canTranscribeFiles, ModelCatalog.installed(next.model) else {
+                    guard saveOnly || (next.model.canTranscribeFiles && ModelCatalog.installed(next.model)) else {
                         throw CaptionError.message("Download \(next.model.title) or choose an installed transcription model.")
                     }
-                    let result = try await worker.transcribe(self.source(next), model: next.model, checkpointURL: self.checkpointURL(next.id), normalizedCache: self.normalizedURL(next.id)) { [weak self] progress, text in
-                        await self?.report(next.id, generation: token, progress: progress, text: text)
+                    let relay = PreviewRelay { [weak self] progress, text in
+                        self?.report(next.id, generation: token, progress: progress, text: text)
                     }
+                    defer { relay.close() }
+                    let result = try await worker.transcribe(self.source(next), model: next.model, checkpointURL: self.checkpointURL(next.id), normalizedCache: self.normalizedURL(next.id)) { progress, text in
+                        relay.send(progress, text)
+                    }
+                    relay.flush()
                     try Task.checkCancellation()
                     guard token == self.generation, var finished = self.job(next.id) else { break }
                     finished.status = .complete
@@ -523,6 +532,33 @@ final class UploadQueue: ObservableObject {
         background.report(file: jobs[index].name, fraction: progress, completed: completedJobs,
                           remaining: jobs.filter { $0.status == .queued || $0.status == .transcribing }.count)
     }
+    func saveEdit(_ id: UUID, text: String, cues: [TranscriptCue], urgent: Bool) -> Task<Bool, Never> {
+        if urgent {
+            let saved = update(id, cues: cues, text: text)
+            return Task { saved }
+        }
+        guard let index = jobs.firstIndex(where: { $0.id == id && $0.status == .complete }) else { return Task { false } }
+        let validated = cues.map(\.validatingWordTiming)
+        jobs[index].transcript?.text = text
+        jobs[index].transcript?.cues = validated.isEmpty ? nil : validated
+        let write = completionCommit.edit(manifest, snapshot: {
+            UploadQueueArchive(jobs: self.jobs, deletedBatches: self.deletedBatches)
+        }, current: {
+            guard let job = self.job(id), job.status == .complete else { return false }
+            return job.transcript?.text == text && (job.transcript?.cues ?? []) == validated
+        }, committed: {
+            if let job = self.job(id) { self.cloud.update([job], deleted: [], deferredIndex: true) }
+        }, failure: { self.issue = "Couldn't save your edits. " + $0.localizedDescription })
+        if let note = jobs[index].savedNoteID, let store, store.recordings.contains(where: { $0.id == note }) {
+            let copy = store.saveEdit(note, text: text, cues: validated, urgent: false)
+            return Task {
+                let savedBoth = await copy.value
+                let savedFile = await write.value
+                return savedBoth && savedFile
+            }
+        }
+        return write
+    }
     @discardableResult func update(_ id: UUID, cues: [TranscriptCue], text: String) -> Bool {
         let cues = cues.map(\.validatingWordTiming)
         guard change(id, { $0.transcript?.text = text; $0.transcript?.cues = cues.isEmpty ? nil : cues }) else { return false }
@@ -532,26 +568,50 @@ final class UploadQueue: ObservableObject {
         return true
     }
     func saveToNotes(_ ids: Set<UUID>) async throws {
-        guard let store else { return }
+        guard let store else { throw CaptionError.message("The recordings library isn’t available.") }
         for id in ids {
-            guard let job = job(id), var transcript = job.transcript else { continue }
+            try Task.checkCancellation()
+            guard let job = job(id), job.status == .complete, var transcript = job.transcript else {
+                throw CaptionError.message("This upload is no longer ready to save.")
+            }
             if let saved = job.savedNoteID, store.recordings.contains(where: { $0.id == saved }) {
-                store.update(saved, text: transcript.text, cues: transcript.cues); continue
+                guard store.update(saved, text: transcript.text, cues: transcript.cues) else {
+                    throw CaptionError.message("Couldn’t update the saved recording. Free space and retry.")
+                }
+                continue
             }
             transcript.id = job.savedNoteID ?? transcript.id
-            if store.cloudSync.isRecordingCleared(transcript.id) { transcript.id = UUID() }
+            if store.cloudSync.isRecordingCleared(transcript.id) || store.deletedRecordings.contains(where: { $0.id == transcript.id }) {
+                transcript.id = UUID()
+            }
             let mediaID = transcript.id == job.transcript?.id ? id : transcript.id
             let filename = mediaID.uuidString + "-upload." + (source(job).pathExtension.isEmpty ? "bin" : source(job).pathExtension)
             let destination = VoiceStore.directory.appendingPathComponent("Recordings").appendingPathComponent(filename)
             let original = source(job)
             try await Task.detached(priority: .userInitiated) {
-                try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-                if !FileManager.default.fileExists(atPath: destination.path) { try FileManager.default.copyItem(at: original, to: destination) }
+                let files = FileManager.default
+                try files.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if !files.fileExists(atPath: destination.path) {
+                    let staging = destination.deletingLastPathComponent().appendingPathComponent(UUID().uuidString + ".pending")
+                    defer { try? files.removeItem(at: staging) }
+                    try files.copyItem(at: original, to: staging)
+                    try files.moveItem(at: staging, to: destination)
+                }
+                let size = try original.resourceValues(forKeys: [.fileSizeKey]).fileSize
+                guard let size, size > 0, try destination.resourceValues(forKeys: [.fileSizeKey]).fileSize == size else {
+                    throw CaptionError.message("The saved copy of the audio is incomplete. The original upload was kept.")
+                }
             }.value
-            guard self.job(id) != nil else { continue }
             transcript.audioFile = filename
-            store.saveImported(transcript)
-            change(id) { $0.savedNoteID = transcript.id }
+            let item = transcript
+            try await store.saveImported(item) {
+                guard let current = self.job(id), current.status == .complete else { return false }
+                return current.transcript?.text == item.text && current.transcript?.cues == item.cues &&
+                    current.savedNoteID == job.savedNoteID
+            }
+            guard change(id, { $0.savedNoteID = item.id }) else {
+                throw CaptionError.message("The recording was saved, but the upload link could not be saved. Retry to link it.")
+            }
         }
     }
     func delete(_ ids: Set<UUID>) async {
@@ -660,7 +720,10 @@ final class UploadQueue: ObservableObject {
     }
     #endif
     func refreshCloud() { cloud.start() }
-    func resumeCloudAfterReset() { cloud.resumeAfterReset() }
+    func resumeCloudAfterReset(completed: Bool = false) {
+        if completed { completionCommit.didReset() }
+        cloud.resumeAfterReset()
+    }
     func reset() async {
         await cloud.suspendForReset()
         generation = UUID(); task?.cancel(); await task?.value; task = nil

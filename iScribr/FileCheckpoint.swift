@@ -8,6 +8,7 @@ struct FileTranscriptionCheckpoint: Codable, Sendable {
     var cues: [TranscriptCue]
     var detectedLanguage: String? = nil
     var inputRevision: String? = nil
+    var committedWindows: Int? = nil
     func validate(revision: String) throws {
         if let inputRevision, inputRevision != revision {
             throw CaptionError.message("The source audio or model changed. Start a new transcription to use the new version.")
@@ -17,6 +18,49 @@ struct FileTranscriptionCheckpoint: Codable, Sendable {
     var fraction: Double { Double(nextSample) / Double(max(1, totalSamples)) }
 }
 enum FileCheckpointStore {
+    private struct Index: Codable {
+        let version: Int
+        let model: CaptionModel
+        let inputRevision: String
+        let totalSamples: Int64
+        let count: Int
+        let previous: Int64
+        let boundary: Int64
+        let token: UUID
+    }
+
+    private static func index(in folder: URL) throws -> Index? {
+        let url = folder.appendingPathComponent("index.json")
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let value = try JSONDecoder().decode(Index.self, from: Data(contentsOf: url))
+        guard value.version == 2, value.count > 0, value.previous >= 0,
+              value.previous < value.boundary, value.boundary <= value.totalSamples,
+              Int64(value.count) <= value.boundary else { throw invalidCheckpoint }
+        return value
+    }
+
+    private static func indexedWindow(_ number: Int, in folder: URL, index: Index) throws -> Window? {
+        let url = folder.appendingPathComponent("part-\(number).json")
+        let window: Window
+        do {
+            window = try JSONDecoder().decode(Window.self, from: Data(contentsOf: url))
+        } catch is DecodingError where number == index.count {
+            return nil
+        } catch let error as CocoaError where number == index.count && error.code == .fileReadNoSuchFile {
+            return nil
+        }
+        guard window.model == index.model, window.inputRevision == index.inputRevision,
+              window.totalSamples == index.totalSamples, window.sequence == number,
+              window.token != nil, window.firstSample >= 0, window.nextSample > window.firstSample,
+              window.nextSample <= index.totalSamples else { throw invalidCheckpoint }
+        if number == index.count {
+            // A retry may have replaced a corrupt tail just before a crash.
+            guard window.token == index.token else { return nil }
+            guard window.firstSample == index.previous, window.nextSample == index.boundary else { throw invalidCheckpoint }
+        }
+        return window
+    }
+
     static func load(_ url: URL?, model: CaptionModel) throws -> FileTranscriptionCheckpoint? {
         guard let url, let isDirectory = directoryStatus(url) else { return nil }
         if !isDirectory {
@@ -24,6 +68,24 @@ enum FileCheckpointStore {
             guard state.model == model else { return nil }
             guard state.nextSample >= 0, state.totalSamples > 0, state.nextSample <= state.totalSamples else { throw invalidCheckpoint }
             return state
+        }
+        if let head = try index(in: url) {
+            guard head.model == model else { return nil }
+            var result = FileTranscriptionCheckpoint(model: model, nextSample: 0, totalSamples: head.totalSamples,
+                cues: [], inputRevision: head.inputRevision, committedWindows: 0)
+            for number in 1...head.count {
+                try Task.checkCancellation()
+                guard let part = try indexedWindow(number, in: url, index: head) else {
+                    guard number == head.count, result.nextSample == head.previous else { throw invalidCheckpoint }
+                    break
+                }
+                guard part.firstSample == result.nextSample else { throw invalidCheckpoint }
+                result.cues.append(contentsOf: part.cues)
+                result.nextSample = part.nextSample
+                result.detectedLanguage = part.detectedLanguage
+                result.committedWindows = number
+            }
+            return result
         }
         let decoder = JSONDecoder()
         var state: FileTranscriptionCheckpoint?
@@ -49,10 +111,23 @@ enum FileCheckpointStore {
         var fraction: Double { Double(nextSample) / Double(max(1, totalSamples)) }
     }
 
+    static func complete(_ url: URL, model: CaptionModel) async -> Bool {
+        guard let state = try? position(url, model: model) else { return false }
+        return state.totalSamples > 0 && state.nextSample == state.totalSamples
+    }
+
     static func position(_ url: URL, model: CaptionModel) throws -> Position? {
         guard let isDirectory = directoryStatus(url) else { return nil }
         if !isDirectory {
             return try load(url, model: model).map { Position(nextSample: $0.nextSample, totalSamples: $0.totalSamples) }
+        }
+        if let head = try index(in: url) {
+            guard head.model == model else { return nil }
+            let last = try indexedWindow(head.count, in: url, index: head)
+            if last == nil {
+                return try load(url, model: model).map { Position(nextSample: $0.nextSample, totalSamples: $0.totalSamples) }
+            }
+            return Position(nextSample: head.boundary, totalSamples: head.totalSamples)
         }
         guard let (boundary, file) = try windows(in: url).last else { return nil }
         let window = try JSONDecoder().decode(Window.self, from: Data(contentsOf: file))
@@ -67,11 +142,22 @@ enum FileCheckpointStore {
     struct Writer: Sendable {
         private let url: URL?
         private let segmented: Bool
+        let indexed: Bool
 
         init(_ url: URL?, resume: FileTranscriptionCheckpoint, segmented: Bool) throws {
             self.url = url
             let existingDirectory = url.flatMap(FileCheckpointStore.directoryStatus)
             self.segmented = existingDirectory ?? segmented
+            indexed = self.segmented && resume.inputRevision != nil &&
+                (resume.committedWindows != nil || resume.nextSample == 0)
+            if let url, existingDirectory == true, let head = try FileCheckpointStore.index(in: url) {
+                guard head.model == resume.model, head.inputRevision == resume.inputRevision,
+                      head.totalSamples == resume.totalSamples, let count = resume.committedWindows,
+                      (count == head.count && resume.nextSample == head.boundary) ||
+                      (count == head.count - 1 && resume.nextSample == head.previous) else {
+                    throw FileCheckpointStore.invalidCheckpoint
+                }
+            }
             if let url, existingDirectory == true, resume.nextSample == 0,
                !(try FileCheckpointStore.windows(in: url)).isEmpty {
                 // A mismatched model must never erase another pass implicitly.
@@ -85,8 +171,18 @@ enum FileCheckpointStore {
             let encoder = JSONEncoder()
             if segmented {
                 try files.createDirectory(at: url, withIntermediateDirectories: true)
+                let token = indexed ? UUID() : nil
                 let window = Window(model: state.model, firstSample: firstSample, nextSample: state.nextSample,
-                                    totalSamples: state.totalSamples, cues: cues, detectedLanguage: state.detectedLanguage, inputRevision: state.inputRevision)
+                                    totalSamples: state.totalSamples, cues: cues, detectedLanguage: state.detectedLanguage, inputRevision: state.inputRevision,
+                                    sequence: state.committedWindows, token: token)
+                if let token, let count = state.committedWindows, let revision = state.inputRevision {
+                    let part = url.appendingPathComponent("part-\(count).json")
+                    try encoder.encode(window).write(to: part, options: FileCheckpointStore.writeOptions)
+                    let head = Index(version: 2, model: state.model, inputRevision: revision, totalSamples: state.totalSamples,
+                                     count: count, previous: firstSample, boundary: state.nextSample, token: token)
+                    try encoder.encode(head).write(to: url.appendingPathComponent("index.json"), options: FileCheckpointStore.writeOptions)
+                    return
+                }
                 try encoder.encode(window).write(to: url.appendingPathComponent("\(state.nextSample).json"), options: FileCheckpointStore.writeOptions)
             } else {
                 try files.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -103,6 +199,8 @@ enum FileCheckpointStore {
         let cues: [TranscriptCue]
         let detectedLanguage: String?
         let inputRevision: String?
+        let sequence: Int?
+        let token: UUID?
     }
 
     private static func directoryStatus(_ url: URL) -> Bool? {
@@ -137,6 +235,62 @@ enum FileCheckpointStore {
 /// its view from the resume event followed by committed windows in order.
 enum PreviewDelta: Sendable {
     case resume([String]), commit([String]), draft(String)
+}
+
+/// One scheduled UI delivery per job. Committed rows accumulate once while
+/// the main actor is busy. Only the most recent draft and fraction survive.
+final class PreviewRelay: @unchecked Sendable {
+    typealias Delivery = @MainActor @Sendable (Double, PreviewDelta) -> Void
+    private struct Batch {
+        var fraction = 0.0
+        var rows: [String] = []
+        var resume = false
+        var committed = false
+        var draft: String?
+    }
+    private let lock = NSLock()
+    private var batch = Batch()
+    private var scheduled = false
+    private var closed = false
+    private let deliver: Delivery
+
+    init(deliver: @escaping Delivery) { self.deliver = deliver }
+
+    func send(_ fraction: Double, _ delta: PreviewDelta) {
+        let schedule = lock.withLock { () -> Bool in
+            guard !closed else { return false }
+            switch delta {
+            case .resume(let lines): batch = Batch(rows: lines, resume: true)
+            case .commit(let lines):
+                batch.rows.append(contentsOf: lines)
+                batch.committed = true
+                batch.draft = nil
+            case .draft(let text): batch.draft = text
+            }
+            batch.fraction = fraction
+            guard !scheduled else { return false }
+            scheduled = true
+            return true
+        }
+        if schedule { Task { @MainActor [weak self] in self?.flush() } }
+    }
+
+    @MainActor func flush() {
+        let next = lock.withLock { () -> Batch? in
+            guard scheduled, !closed else { return nil }
+            scheduled = false
+            defer { batch = Batch() }
+            return batch
+        }
+        guard let next else { return }
+        if next.resume { deliver(next.fraction, .resume(next.rows)) }
+        else if next.committed { deliver(next.fraction, .commit(next.rows)) }
+        if let draft = next.draft { deliver(next.fraction, .draft(draft)) }
+    }
+
+    @MainActor func close() {
+        lock.withLock { closed = true; batch = Batch() }
+    }
 }
 
 struct PreviewDocument {
@@ -186,6 +340,8 @@ struct FileTranscriptionProgress {
         }
         var needsSeparator = !state.cues.isEmpty
         let previousLanguage = state.detectedLanguage
+        let previousCount = state.committedWindows
+        if writer.indexed { state.committedWindows = (previousCount ?? 0) + 1 }
         state.nextSample = boundary
         state.cues.append(contentsOf: cues)
         if let language { state.detectedLanguage = language }
@@ -194,6 +350,7 @@ struct FileTranscriptionProgress {
             state.cues.removeLast(cues.count)
             state.nextSample = first
             state.detectedLanguage = previousLanguage
+            state.committedWindows = previousCount
             throw error
         }
         for cue in cues {

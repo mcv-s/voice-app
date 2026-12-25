@@ -7,7 +7,7 @@ struct TranscriptTextArea: View {
     let cues: [TranscriptCue]
     @ObservedObject var playback: MediaPlayback
     var editable = true
-    var save: (String, [TranscriptCue]) -> Bool
+    var save: (String, [TranscriptCue], Bool) -> Task<Bool, Never>
     @AppStorage("captionSize") private var size = 36.0
     @AppStorage("transcriptFont") private var family = "system"
     @AppStorage("transcriptBold") private var bold = false
@@ -45,7 +45,7 @@ private struct NativeTranscriptTextView: UIViewRepresentable {
     let style: TranscriptTextStyle
     let layoutRevision: Int
     let layoutChanged: () -> Void
-    let save: (String, [TranscriptCue]) -> Bool
+    let save: (String, [TranscriptCue], Bool) -> Task<Bool, Never>
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeUIView(context: Context) -> UITextView {
         let view = UITextView(usingTextLayoutManager: true)
@@ -82,6 +82,7 @@ private struct NativeTranscriptTextView: UIViewRepresentable {
         private var lastOffset: CGFloat?
         private var pendingSave: DispatchWorkItem?
         private var dirty = false
+        private var editRevision: UInt64 = 0
         private var lifecycle: NSObjectProtocol?
         private var measuredWidth: CGFloat = 0
         private var measuredHeight: CGFloat?
@@ -105,7 +106,7 @@ private struct NativeTranscriptTextView: UIViewRepresentable {
             }
             if next.editable != source.editable { view.isEditable = next.editable }
             source = next
-            if changedSource, next.text != document.text {
+            if changedSource, !dirty, next.text != document.text {
                 pendingSave?.cancel(); dirty = false
                 document = TranscriptDocument(text: next.text, cues: next.cues)
                 clearHighlight()
@@ -238,13 +239,13 @@ private struct NativeTranscriptTextView: UIViewRepresentable {
         }
         func textViewDidChange(_ textView: UITextView) {
             document.reconcile(textView.text)
-            dirty = true; updateHighlight()
+            editRevision &+= 1; dirty = true; updateHighlight()
             measuredHeight = nil
             textView.invalidateIntrinsicContentSize()
             source.layoutChanged()
             keepCaretVisible()
             pendingSave?.cancel()
-            let work = DispatchWorkItem { [weak self] in self?.flush() }
+            let work = DispatchWorkItem { [weak self] in self?.flush(urgent: false) }
             pendingSave = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
         }
@@ -268,11 +269,17 @@ private struct NativeTranscriptTextView: UIViewRepresentable {
                 }
             }
         }
-        func flush() {
+        func flush(urgent: Bool = true) {
             pendingSave?.cancel(); pendingSave = nil
             guard dirty else { return }
-            // Commit after a typing pause, on focus loss, navigation, or backgrounding.
-            dirty = !source.save(document.text, document.cues)
+            editRevision &+= 1
+            let revision = editRevision
+            let write = source.save(document.text, document.cues, urgent)
+            Task { @MainActor [weak self] in
+                let saved = await write.value
+                guard let self, self.editRevision == revision else { return }
+                self.dirty = !saved
+            }
         }
         func detach() {
             flush()

@@ -89,6 +89,27 @@ enum RuntimeSelection {
         }
     }
 
+    static func awaitBatchCapacity() async throws {
+        try Task.checkCancellation()
+        while ProcessInfo.processInfo.thermalState == .critical {
+            if calibration != nil { throw CancellationError() }
+            try await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+    }
+
+    static func atBoundary() async throws {
+        try await awaitBatchCapacity()
+        try checkPermit()
+        guard let plan, mode == .automatic else { return }
+        let process = ProcessInfo.processInfo
+        if calibration != nil && (permit?.invalid == true || process.thermalState.rawValue >= 2 || process.isLowPowerModeEnabled) {
+            throw CancellationError()
+        }
+        if plan.threads > 2 && (permit?.invalid == true || process.thermalState.rawValue >= 2 || process.isLowPowerModeEnabled) {
+            throw RetryOnCPU()
+        }
+    }
+
     static func checkPermit() throws {
         guard let device = plan?.device, device == .metal || device == .coreMLProvider else { return }
         if permit?.invalid == true || ProcessInfo.processInfo.thermalState.rawValue >= 2 || ProcessInfo.processInfo.isLowPowerModeEnabled {
@@ -113,7 +134,13 @@ enum RuntimeSelection {
 
     static func coreML(_ work: InferenceWork) async -> MLComputeUnits {
         let h = await HardwareMonitor.snapshot()
-        switch InferencePolicy.candidates(.coreML, work: work, on: h, mode: mode)[0].device {
+        let eligible = InferencePolicy.candidates(.coreML, work: work, on: h, mode: mode)
+        var device = eligible[0].device
+        if work == .file, let selected = plan, selected.device == .cpu && selected.threads == 0 {
+            device = .cpu
+        }
+        if permit?.invalid == true { device = .cpu }
+        switch device {
         case .neuralAndCPU: return .cpuAndNeuralEngine
         case .all: return .all
         default: return .cpuOnly
@@ -126,6 +153,24 @@ enum RuntimeSelection {
 actor InferenceCoordinator {
     static let shared = InferenceCoordinator()
     private var rejected = Set<String>()
+    private var recovery = RecoveryInterval()
+    func restrictTemporarily() { recovery.restrict(at: ProcessInfo.processInfo.systemUptime) }
+
+    private func prefix(_ model: CaptionModel) -> String {
+        Data(SHA256.hash(data: Data(model.rawValue.utf8))).base64EncodedString() + "."
+    }
+    func invalidate(_ model: CaptionModel) {
+        let tag = prefix(model)
+        rejected = rejected.filter { !$0.hasPrefix(tag) }
+        loadProfiles()
+        profiles = profiles?.filter { !$0.key.hasPrefix(tag) }
+        try? writeProfiles()
+    }
+    func reset() {
+        profiles = [:]
+        rejected.removeAll()
+        try? FileManager.default.removeItem(at: url)
+    }
     private var profiles: [String: Calibration]?
     private let url = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("inference-profiles-v1.json")
@@ -137,7 +182,7 @@ actor InferenceCoordinator {
         let identity = [build, p.operatingSystemVersionString, String(p.processorCount),
                         String(p.physicalMemory), String(h.desktop), String(h.metal), String(h.neural), String(RuntimeSelection.coreMLProvider),
                         RuntimeSelection.runtime(for: model).rawValue, "file-v1", receipt].joined(separator: "|")
-        return Data(SHA256.hash(data: Data(identity.utf8))).base64EncodedString()
+        return prefix(model) + Data(SHA256.hash(data: Data(identity.utf8))).base64EncodedString()
     }
 
     func options(_ model: CaptionModel, on h: ResourceSnapshot) -> [ExecutionPlan] {
@@ -147,7 +192,8 @@ actor InferenceCoordinator {
     }
 
     func select(_ model: CaptionModel, on h: ResourceSnapshot) -> ExecutionPlan {
-        let plans = options(model, on: h)
+        let permitted = recovery.snapshot(h, at: ProcessInfo.processInfo.systemUptime)
+        let plans = options(model, on: RuntimeSelection.mode == .automatic ? permitted : h)
         if let forced = RuntimeSelection.calibration, plans.contains(forced) { return forced }
         if RuntimeSelection.mode == .observe {
             let alternatives = InferencePolicy.candidates(RuntimeSelection.runtime(for: model), work: .file, on: h, coreMLProvider: RuntimeSelection.coreMLProvider)
@@ -155,9 +201,7 @@ actor InferenceCoordinator {
         }
         let id = key(model, h)
         if rejected.contains(id), RuntimeSelection.mode == .automatic { return plans[0].cpuFallback }
-        if profiles == nil {
-            profiles = (try? JSONDecoder().decode([String: Calibration].self, from: Data(contentsOf: url))) ?? [:]
-        }
+        loadProfiles()
         if RuntimeSelection.mode == .automatic, !h.constrained, h.active,
            let chosen = profiles?[id]?.winner(among: plans) { return chosen }
         return plans[0]
@@ -166,6 +210,7 @@ actor InferenceCoordinator {
     func needsCalibration(_ model: CaptionModel, on h: ResourceSnapshot) -> Bool {
         let id = key(model, h)
         _ = select(model, on: h)
+        guard !recovery.snapshot(h, at: ProcessInfo.processInfo.systemUptime).constrained else { return false }
         return profiles?[id] == nil && !rejected.contains(id) && options(model, on: h).count > 1
     }
 
@@ -182,7 +227,17 @@ actor InferenceCoordinator {
     func store(_ profile: Calibration, model: CaptionModel, on h: ResourceSnapshot) throws {
         _ = select(model, on: h)
         if (profiles?.count ?? 0) >= 64 { profiles = [:] }
-        profiles?[key(model, h)] = profile
+        let id = key(model, h)
+        profiles?[id] = profile
+        try writeProfiles()
+    }
+
+    private func loadProfiles() {
+        guard profiles == nil else { return }
+        profiles = (try? JSONDecoder().decode([String: Calibration].self, from: Data(contentsOf: url))) ?? [:]
+    }
+
+    private func writeProfiles() throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try JSONEncoder().encode(profiles ?? [:]).write(to: url, options: .atomic)
     }

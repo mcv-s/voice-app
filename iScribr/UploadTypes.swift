@@ -61,6 +61,7 @@ final class UploadCloudSync {
     private let worker = ICloudFileWorker()
     private var entries: [UUID: CloudUploadRevision] = [:]
     private let indexWriter = ArchiveCommit()
+    private var encoding: [UUID: UUID] = [:]
     private var timer: Timer?
     private var task: Task<Void, Never>?
     private var pending = false
@@ -87,6 +88,36 @@ final class UploadCloudSync {
 
     func update(_ uploads: [UploadJob], deleted: [UploadJob], restoring: Set<UUID> = [], deferredIndex: Bool = false) {
         guard !suspended else { return }
+        for item in uploads { encoding[item.id] = nil }
+        for item in deleted { encoding[item.id] = nil }
+        if deferredIndex, uploads.count == 1, let job = uploads.first, deleted.isEmpty, restoring.isEmpty {
+            let token = UUID()
+            encoding[job.id] = token
+            Task { [weak self] in
+                let payload = await Self.encode(job)
+                guard let self, !self.suspended, self.encoding[job.id] == token else { return }
+                self.encoding[job.id] = nil
+                switch payload {
+                case .success(let data):
+                    self.merge([job], deleted: [], restoring: [], prepared: data)
+                case .failure(let error):
+                    self.onError?("Couldn’t prepare uploads for iCloud. " + error.localizedDescription)
+                }
+            }
+            return
+        }
+        merge(uploads, deleted: deleted, restoring: restoring, prepared: nil)
+    }
+
+    private nonisolated static func encode(_ job: UploadJob) async -> Result<Data, Error> {
+        Result {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            return try encoder.encode(job.cloudSnapshot)
+        }
+    }
+
+    private func merge(_ uploads: [UploadJob], deleted: [UploadJob], restoring: Set<UUID>, prepared: Data?) {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         do {
@@ -97,7 +128,7 @@ final class UploadCloudSync {
                     let previous = entries[item.id]
                     guard previous?.cleared != true else { continue }
                     if !removed, let previous, previous.payload == nil, !restoring.contains(item.id) { continue }
-                    let data = try encoder.encode(item.cloudSnapshot)
+                    let data = try prepared ?? encoder.encode(item.cloudSnapshot)
                     let payload = removed ? nil : data
                     let trashPayload = removed ? data : nil
                     if let previous, previous.payload == payload, previous.trashPayload == trashPayload { continue }
@@ -112,7 +143,7 @@ final class UploadCloudSync {
                 }
             }
             guard changed else { return }
-            if deferredIndex && deleted.isEmpty && restoring.isEmpty {
+            if prepared != nil {
                 indexWriter.schedule(index, snapshot: { Array(self.entries.values) }) { [weak self] error in
                     if let error { self?.onError?("Couldn’t prepare uploads for iCloud. " + error.localizedDescription) }
                     else { self?.sync() }
@@ -131,6 +162,7 @@ final class UploadCloudSync {
     func clear(_ uploads: [UploadJob]) throws {
         let previous = entries
         for job in uploads {
+            encoding[job.id] = nil
             let modified = max(Date(), (entries[job.id]?.modified ?? .distantPast).addingTimeInterval(0.001))
             entries[job.id] = CloudUploadRevision(id: job.id, file: job.file, payload: nil, modified: modified,
                                                  revision: UUID(), restoredDeletion: nil, cleared: true)
@@ -142,6 +174,7 @@ final class UploadCloudSync {
 
     func suspendForReset() async {
         suspended = true
+        encoding.removeAll()
         indexWriter.cancelPending()
         pending = false
         await task?.value
@@ -177,6 +210,8 @@ final class UploadCloudSync {
                     var removed = Set<UUID>()
                     var cleared = Set<UUID>()
                     for entry in incoming {
+                        // The next sync reconciles against the newly committed local payload.
+                        if self.encoding[entry.id] != nil { continue }
                         if let current = self.entries[entry.id], !entry.supersedes(current) { continue }
                         if let payload = entry.payload {
                             let job = try JSONDecoder().decode(UploadJob.self, from: payload)

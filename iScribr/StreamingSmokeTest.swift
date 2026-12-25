@@ -190,6 +190,16 @@ extension VoiceStore {
                 stop(askToKeep: checksTrash)
                 for _ in 0..<100 where busy { try await Task.sleep(nanoseconds: 100_000_000) }
                 let finished = recordings.first { $0.id == id }
+                if arguments.contains("--fail-audio-close") || arguments.contains("--fail-final-save-once") {
+                    let pending = try RecordingCheckpoint.recover(checkpoint)
+                    let kept = finished?.unfinished == true && lastSavedID == nil &&
+                        recordingAwaitingDecisionID == nil && generatingNotesID != id &&
+                        pending.id == id && !pending.text.isEmpty && status == "Recovery pending" &&
+                        (audioURL(for: pending).map { FileManager.default.fileExists(atPath: $0.path) } ?? false)
+                    report["failure_keeps_recovery_only"] = kept
+                    report["passed"] = activePassed && backlogPassed && kept
+                    return
+                }
                 if checksTrash {
                     guard recordingAwaitingDecisionID == id, lastSavedID == nil else {
                         throw CaptionError.message("Stopping did not queue a Keep or Delete choice.")

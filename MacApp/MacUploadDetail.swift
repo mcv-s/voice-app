@@ -33,7 +33,7 @@ struct MacUploadDetail: View {
                         VStack(alignment: .leading, spacing: 24) {
                             MacMediaControls(playback: playback)
                             if let transcript = item.job.transcript, item.job.status == .complete {
-                                MacTranscriptText(transcript: transcript, playback: playback) { text, cues in store.update(id, text: text, cues: cues) }
+                                MacTranscriptText(transcript: transcript, playback: playback) { text, cues, urgent in store.saveEdit(id, text: text, cues: cues, urgent: urgent) }.id(id)
                                 if let previous = transcript.originalText { DisclosureGroup("Previous Transcription") { Text(previous).textSelection(.enabled).font(.body) } }
                                 if let issue = item.exportIssue {
                                     GroupBox("Watch-Folder Export") { Text(issue).foregroundStyle(.red); Button("Retry Export") { Task { await store.exportWatched(id) } } }

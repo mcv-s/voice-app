@@ -41,6 +41,7 @@ enum InferencePolicy {
         let cpu = ExecutionPlan(device: .cpu, threads: mode == .automatic ? Int32(count) : base)
         if runtime == .managed { return [ExecutionPlan(device: .managed, threads: 0)] }
         if runtime == .coreML {
+            let cpu = ExecutionPlan(device: .cpu, threads: 0)
             // Background GPU access is never implied by a foreground session.
             guard h.active, !h.memoryPressure, !h.critical else { return [cpu] }
             if h.neural && !h.hot { return [ExecutionPlan(device: .neuralAndCPU, threads: 0), cpu] }
@@ -57,13 +58,13 @@ enum InferencePolicy {
         if !h.constrained && h.active {
             // A continuous microphone stream must survive a screen lock.
             if runtime == .whisper && h.metal && (h.desktop || work == .file) {
-                result.insert(ExecutionPlan(device: .metal, threads: cpu.threads), at: 0)
+                result.insert(ExecutionPlan(device: .metal, threads: base), at: 0)
             }
             if runtime == .llama && h.metal && work == .notes {
                 result.insert(ExecutionPlan(device: .metal, threads: cpu.threads), at: 0)
             }
             if runtime == .sherpa && coreMLProvider && h.neural && work == .file {
-                result.append(ExecutionPlan(device: .coreMLProvider, threads: cpu.threads))
+                result.append(ExecutionPlan(device: .coreMLProvider, threads: base))
             }
             if work == .file {
                 // Compare alternatives against the shipping configuration first.
@@ -82,8 +83,28 @@ enum InferencePolicy {
     }
 }
 
+/// Avoid oscillation after a foreground transition or pressure event.
+/// Use monotonic time so a clock change cannot prematurely promote a plan.
+struct RecoveryInterval: Sendable {
+    private var eligibleAt: Double = 0
+    mutating func restrict(at now: Double) { eligibleAt = now + 15 }
+    mutating func snapshot(_ current: ResourceSnapshot, at now: Double) -> ResourceSnapshot {
+        if current.constrained || !current.active { restrict(at: now) }
+        var result = current
+        if now < eligibleAt { result.memoryPressure = true }
+        return result
+    }
+}
+
 struct Calibration: Codable, Sendable {
     private(set) var timings: [String: [Double]] = [:]
+    private(set) var cold: [String: Double]? = nil
+    mutating func recordCold(_ seconds: Double, for plan: ExecutionPlan) {
+        guard seconds.isFinite, seconds > 0 else { return }
+        if cold == nil { cold = [:] }
+        let id = key(plan)
+        cold?[id] = seconds
+    }
     private func key(_ plan: ExecutionPlan) -> String { plan.device.rawValue + "-" + String(plan.threads) }
 
     mutating func record(_ seconds: Double, for plan: ExecutionPlan) {
@@ -101,6 +122,10 @@ struct Calibration: Codable, Sendable {
         guard let reference = median(first) else { return first }
         var winner = first, fastest = reference
         for plan in plans.dropFirst() {
+            // A faster steady state must not hide a costly first load on short files.
+            if let cold, let baseline = cold[key(first)] {
+                guard let candidate = cold[key(plan)], candidate <= baseline * 1.10 else { continue }
+            }
             if let measured = median(plan), measured <= reference * 0.90, measured < fastest {
                 winner = plan
                 fastest = measured

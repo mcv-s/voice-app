@@ -17,10 +17,11 @@ final class RefinementAudio: @unchecked Sendable {
     private var writeBuffer: AVAudioPCMBuffer?
     private var diskFailure: String?
     private var writtenFrames: Int64 = 0
+    var savedFrames: Int64 { stateLock.withLock { writtenFrames } }
     static let directory = FileManager.default.temporaryDirectory.appendingPathComponent("iScribrRefinement", isDirectory: true)
     func start(at destination: URL? = nil) async throws {
         try await perform {
-            self.file = nil; self.writeBuffer = nil; self.diskFailure = nil; self.writtenFrames = 0
+            self.file = nil; self.writeBuffer = nil; self.diskFailure = nil; self.stateLock.withLock { self.writtenFrames = 0 }
             let url = destination ?? Self.directory.appendingPathComponent(UUID().uuidString + ".caf")
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)!
@@ -69,7 +70,7 @@ final class RefinementAudio: @unchecked Sendable {
         buffer.frameLength = AVAudioFrameCount(samples.count)
         samples.withUnsafeBufferPointer { output.update(from: $0.baseAddress!, count: $0.count) }
         try file.write(from: buffer)
-        writtenFrames += Int64(buffer.frameLength)
+        stateLock.withLock { writtenFrames += Int64(buffer.frameLength) }
     }
     func recordingError() -> String? { stateLock.withLock { failure } }
     func close() async -> URL? {
@@ -85,7 +86,7 @@ final class RefinementAudio: @unchecked Sendable {
                         self.stateLock.withLock { self.failure = "Simulated audio close failure. Recovery files were kept." }
                     }
                     #endif
-                    if file?.length != self.writtenFrames || self.writtenFrames == 0 {
+                    if file?.length != self.savedFrames || self.savedFrames == 0 {
                         self.stateLock.withLock {
                             if self.failure == nil { self.failure = "Recording audio could not be verified. Recovery files were kept." }
                         }
@@ -240,7 +241,7 @@ extension TranscriptRefiner {
         // central window. A checkpoint never depends on temporary look-ahead text.
         while progress.state.nextSample < audio.length {
             try Task.checkCancellation()
-            try RuntimeSelection.checkPermit()
+            try await RuntimeSelection.atBoundary()
             let first = progress.state.nextSample, boundary = min(audio.length, first + 16000 * 26)
             let decodeStart = max(0, first - 16000 * 2), decodeEnd = min(audio.length, boundary + 16000 * 2)
             audio.framePosition = decodeStart

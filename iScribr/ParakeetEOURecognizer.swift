@@ -47,6 +47,7 @@ actor ParakeetEOURecognizer {
             encoder = try MLModel(contentsOf: encoderURL, configuration: config)
             encoderUnits = requested
         } catch where requested != .cpuOnly {
+            if RuntimeSelection.calibration != nil { throw error }
             rejectedAcceleration = true
             config.computeUnits = .cpuOnly
             encoder = try MLModel(contentsOf: encoderURL, configuration: config)
@@ -59,6 +60,7 @@ actor ParakeetEOURecognizer {
         do {
             return try encoder.prediction(from: inputs)
         } catch where encoderUnits != .cpuOnly {
+            if RuntimeSelection.calibration != nil { throw error }
             // iOS can revoke accelerator access after the active-state check.
             // Retry the same encoder inputs before committing any cache changes.
             rejectedAcceleration = true

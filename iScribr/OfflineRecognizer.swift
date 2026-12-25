@@ -81,7 +81,7 @@ actor OfflineRecognizer {
     }
 
     private func prepareNeuralRecognizer(for model: CaptionModel) async {
-        let useNeuralSenseVoice = model == .senseVoice && !neuralSenseVoiceFailed && ModelCatalog.neuralEngineInstalled(model)
+        let useNeuralSenseVoice = RuntimeSelection.calibration == nil && model == .senseVoice && !neuralSenseVoiceFailed && ModelCatalog.neuralEngineInstalled(model)
         if useNeuralSenseVoice, await RuntimeSelection.coreML(.file) == .cpuAndNeuralEngine {
             if neuralSenseVoice == nil, let ready = await SenseVoiceNeuralCache.shared.ready {
                 if let session { SherpaOnnxDestroyOfflineRecognizer(session); self.session = nil }

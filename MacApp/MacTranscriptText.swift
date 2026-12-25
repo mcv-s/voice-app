@@ -4,7 +4,7 @@ import SwiftUI
 struct MacTranscriptText: View {
     let transcript: Transcript
     @ObservedObject var playback: MediaPlayback
-    let save: (String, [TranscriptCue]) -> Bool
+    let save: (String, [TranscriptCue], Bool) -> Task<Bool, Never>
     @AppStorage("macTranscriptSize") private var size = 17.0
     @AppStorage("macTranscriptFont") private var family = "system"
     @State private var revision = 0
@@ -23,7 +23,7 @@ private struct MacExpandingTextView: NSViewRepresentable {
     let family: String
     let revision: Int
     let changed: () -> Void
-    let save: (String, [TranscriptCue]) -> Bool
+    let save: (String, [TranscriptCue], Bool) -> Task<Bool, Never>
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSTextView {
         let storage = NSTextStorage(), layout = NSLayoutManager(), container = NSTextContainer(size: NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
@@ -59,6 +59,7 @@ private struct MacExpandingTextView: NSViewRepresentable {
         private var scrollObservers: [NSObjectProtocol] = []
         private var pending: DispatchWorkItem?
         private var dirty = false
+        private var editRevision: UInt64 = 0
         private var width: CGFloat = 0
         private var height: CGFloat?
         private var lifecycle: NSObjectProtocol?
@@ -81,7 +82,7 @@ private struct MacExpandingTextView: NSViewRepresentable {
                 stopFollowing()
             }
             source = next
-            if external, next.text != document.text {
+            if external, !dirty, next.text != document.text {
                 pending?.cancel(); dirty = false; document = TranscriptDocument(text: next.text, cues: next.cues)
                 clearHighlight(); height = nil
                 view.textStorage?.setAttributedString(NSAttributedString(string: document.text, attributes: attributes))
@@ -204,13 +205,24 @@ private struct MacExpandingTextView: NSViewRepresentable {
             if let replacementString { clearHighlight(); document.replace(affectedCharRange, with: replacementString) }; return true
         }
         func textDidChange(_ notification: Notification) {
-            guard let view else { return }; document.reconcile(view.string); dirty = true; height = nil
+            guard let view else { return }; document.reconcile(view.string); editRevision &+= 1; dirty = true; height = nil
             source.changed(); view.invalidateIntrinsicContentSize(); updateHighlight()
-            pending?.cancel(); let work = DispatchWorkItem { [weak self] in self?.flush() }; pending = work
+            pending?.cancel(); let work = DispatchWorkItem { [weak self] in self?.flush(urgent: false) }; pending = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
         }
         func textDidEndEditing(_ notification: Notification) { flush() }
-        func flush() { pending?.cancel(); pending = nil; guard dirty else { return }; dirty = !source.save(document.text, document.cues) }
+        func flush(urgent: Bool = true) {
+            pending?.cancel(); pending = nil
+            guard dirty else { return }
+            editRevision &+= 1
+            let revision = editRevision
+            let write = source.save(document.text, document.cues, urgent)
+            Task { @MainActor [weak self] in
+                let saved = await write.value
+                guard let self, self.editRevision == revision else { return }
+                self.dirty = !saved
+            }
+        }
         func detach() {
             flush()
             stopFollowing()

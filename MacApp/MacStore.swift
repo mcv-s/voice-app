@@ -74,7 +74,7 @@ final class MacStore: ObservableObject {
                 }
             }
             for item in deleted.flatMap({ $0 }) where !uploads.contains(where: { $0.id == item.id }) { removeWork(item.id) }
-        } catch { issue = "Couldn't restore the library: " + error.localizedDescription }
+        } catch { completionCommit.protectUnreadableArchive(); issue = "Couldn't restore the library: " + error.localizedDescription }
     }
     func start() {
         models.prepareNeuralEngine(for: UploadPreferences.model)
@@ -133,7 +133,8 @@ final class MacStore: ObservableObject {
     }
     @discardableResult func persist(notifyCloud: Bool = true, restoring: Set<UUID> = []) -> Bool {
         completionCommit.invalidate()
-        do { try JSONEncoder().encode(MacQueueArchive(uploads: uploads, deleted: deleted)).write(to: manifest, options: .atomic)
+        do { try completionCommit.requireWritable()
+            try JSONEncoder().encode(MacQueueArchive(uploads: uploads, deleted: deleted)).write(to: manifest, options: .atomic)
             if notifyCloud { cloud.update(uploads.map(\.job), deleted: deleted.flatMap { $0 }.map(\.job), restoring: restoring) }
             return true
         }
@@ -279,8 +280,11 @@ final class MacStore: ObservableObject {
                     break
                 }
                 do {
-                    guard next.job.model.canTranscribeFiles else { throw CaptionError.message("Choose a transcription model.") }
-                    if !ModelCatalog.installed(next.job.model) {
+                    let saveOnly = await FileCheckpointStore.complete(self.checkpoint(next.id), model: next.job.model)
+                    try Task.checkCancellation()
+                    guard token == self.generation, self.item(next.id)?.job.status == .transcribing else { break }
+                    guard saveOnly || next.job.model.canTranscribeFiles else { throw CaptionError.message("Choose a transcription model.") }
+                    if !saveOnly, !ModelCatalog.installed(next.job.model) {
                         if let index = self.uploads.firstIndex(where: { $0.id == next.id }) {
                             self.uploads[index].job.message = "Downloading " + next.job.model.title + "…"
                         }
@@ -288,9 +292,14 @@ final class MacStore: ObservableObject {
                         try Task.checkCancellation()
                         guard ModelCatalog.installed(next.job.model) else { throw CaptionError.message(self.models.issue ?? "Model download didn't finish.") }
                     }
-                    let result = try await worker.transcribe(self.source(next), model: next.job.model, checkpointURL: self.checkpoint(next.id), normalizedCache: self.audioCache(next.id)) { [weak self] progress, text in
-                        await self?.report(next.id, token: token, progress: progress, text: text)
+                    let relay = PreviewRelay { [weak self] progress, text in
+                        self?.report(next.id, token: token, progress: progress, text: text)
                     }
+                    defer { relay.close() }
+                    let result = try await worker.transcribe(self.source(next), model: next.job.model, checkpointURL: self.checkpoint(next.id), normalizedCache: self.audioCache(next.id)) { progress, text in
+                        relay.send(progress, text)
+                    }
+                    relay.flush()
                     try Task.checkCancellation()
                     guard token == self.generation, var finished = self.item(next.id) else { break }
                     finished.job.status = .complete
@@ -340,7 +349,25 @@ final class MacStore: ObservableObject {
         guard token == generation, let index = uploads.firstIndex(where: { $0.id == id }), uploads[index].job.status == .transcribing else { return }
         if preview.receive(text, for: id, fraction: progress), uploads[index].job.progress != progress { uploads[index].job.progress = progress }
     }
-    @discardableResult func update(_ id: UUID, text: String, cues: [TranscriptCue]) -> Bool { change(id) { $0.job.transcript?.text = text; $0.job.transcript?.cues = cues.isEmpty ? nil : cues.map(\.validatingWordTiming) } }
+    func saveEdit(_ id: UUID, text: String, cues: [TranscriptCue], urgent: Bool) -> Task<Bool, Never> {
+        guard let index = uploads.firstIndex(where: { $0.id == id && $0.job.status == .complete }) else { return Task { false } }
+        let validated = cues.map(\.validatingWordTiming)
+        uploads[index].job.transcript?.text = text
+        uploads[index].job.transcript?.cues = validated.isEmpty ? nil : validated
+        if urgent {
+            let result = persist(notifyCloud: false)
+            if result { cloud.update([uploads[index].job], deleted: [], deferredIndex: true) }
+            return Task { result }
+        }
+        return completionCommit.edit(manifest, snapshot: {
+            MacQueueArchive(uploads: self.uploads, deleted: self.deleted)
+        }, current: {
+            guard let job = self.item(id)?.job, job.status == .complete else { return false }
+            return job.transcript?.text == text && (job.transcript?.cues ?? []) == validated
+        }, committed: {
+            if let item = self.item(id) { self.cloud.update([item.job], deleted: [], deferredIndex: true) }
+        }, failure: { self.issue = "Couldn't save your edits. " + $0.localizedDescription })
+    }
     func export(_ ids: Set<UUID>) { NSApp.keyWindow?.makeFirstResponder(nil); exportSelection = ids; showingExport = !ids.isEmpty }
     func exportWatched(_ id: UUID) async {
         guard let upload = item(id) else { return }

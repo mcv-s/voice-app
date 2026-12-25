@@ -25,6 +25,7 @@ actor RecordingCheckpoint {
         let id: UUID
         var changes: [Int: LiveCaptionBlock] = [:]
         var elapsed: Double = 0
+        var writtenFrames: Int64?
     }
     private var page: Page?
     private var writes = 0
@@ -33,11 +34,12 @@ actor RecordingCheckpoint {
         metadata.deletingPathExtension().appendingPathExtension("pages")
     }
 
-    func record(_ id: UUID, changes: [Int: LiveCaptionBlock], elapsed: Double) throws {
+    func record(_ id: UUID, changes: [Int: LiveCaptionBlock], elapsed: Double, writtenFrames: Int64? = nil) throws {
         if page?.id != id { writes = 0; page = Page(id: id) }
         var next = writes % 30 == 0 ? Page(id: id) : (page ?? Page(id: id))
         next.changes.merge(changes) { _, new in new }
         next.elapsed = elapsed
+        next.writtenFrames = writtenFrames
         let folder = Self.pages(for: Self.metadata(in: directory, id: id))
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let file = folder.appendingPathComponent(String(writes / 30) + ".json")
@@ -65,7 +67,7 @@ actor RecordingCheckpoint {
                 if index == blocks.count { blocks.append(block) }
                 else { blocks[index] = block }
             }
-            elapsed = page.elapsed
+            elapsed = page.writtenFrames.map { Double($0) / 16000 } ?? page.elapsed
         }
         return snapshot(base, blocks: blocks, elapsed: elapsed)
     }

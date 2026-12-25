@@ -57,7 +57,7 @@ final class InferenceCalibration {
 
     func schedule(_ model: CaptionModel) {
         guard RuntimeSelection.mode == .automatic,
-              [.sherpa, .whisper, .crisp].contains(RuntimeSelection.runtime(for: model)) else { return }
+              [.sherpa, .whisper, .crisp, .coreML].contains(RuntimeSelection.runtime(for: model)) else { return }
         let previous = task
         previous?.cancel()
         let token = UUID()
@@ -117,7 +117,8 @@ final class InferenceCalibration {
                     if let reference {
                         guard equivalent(reference, result) else { throw RetryOnCPU() }
                     } else { reference = result }
-                    if trial > 0 { candidate.record(seconds, for: plan) }
+                    if trial == 0 { candidate.recordCold(seconds, for: plan) }
+                    else { candidate.record(seconds, for: plan) }
                 }
                 profile = candidate
             } catch is CancellationError { throw CancellationError() }

@@ -25,45 +25,14 @@ final class RecordingMeter: ObservableObject {
     }
 }
 
-/// Keep partial text churn local to the scroll view. The timeline and writer
-/// receive every correction even when multiple revisions share one UI update.
 @MainActor
 final class LiveCaptionDisplay: ObservableObject {
     @Published private(set) var blocks: [LiveCaptionBlock] = []
     private(set) var scrollVersion = 0
-    private var pending: Task<Void, Never>?
-    private var needsScroll = false
-    private var lastPublication = -Double.infinity
-
-    func reset() {
-        pending?.cancel()
-        pending = nil
-        needsScroll = false
-        lastPublication = -Double.infinity
-        blocks = []
-    }
-
-    func update(from store: VoiceStore, scroll: Bool, immediately: Bool) {
-        needsScroll = needsScroll || scroll
-        let remaining = 0.075 - (ProcessInfo.processInfo.systemUptime - lastPublication)
-        if immediately || remaining <= 0 {
-            publish(store)
-        } else if pending == nil {
-            pending = Task { [weak self, weak store] in
-                try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
-                guard !Task.isCancelled, let self, let store else { return }
-                self.publish(store)
-            }
-        }
-    }
-
-    func publish(_ store: VoiceStore) {
-        pending?.cancel()
-        pending = nil
-        if needsScroll { scrollVersion &+= 1 }
-        needsScroll = false
-        lastPublication = ProcessInfo.processInfo.systemUptime
-        blocks = store.timeline.blocks
+    func reset() { blocks = []; scrollVersion = 0 }
+    func apply(_ frame: LiveCaptionSession.Frame) {
+        scrollVersion = frame.scrollVersion
+        blocks = frame.blocks
     }
 }
 
@@ -72,7 +41,7 @@ final class VoiceStore: ObservableObject {
     @Published var text = ""
     let captionDisplay = LiveCaptionDisplay()
     @Published private(set) var captionsSkipped = false
-    fileprivate var timeline = CaptionTimeline()
+    private var liveSession: LiveCaptionSession?
 
     let uploads = UploadQueue()
     let cloudSync = ICloudSync(directory: VoiceStore.directory)
@@ -119,10 +88,7 @@ final class VoiceStore: ObservableObject {
     private var asksToKeepStoppedRecording = false
     @Published private(set) var activeRecordingID: UUID?
     private var sessionCaptionModel: CaptionModel = .zipformer
-    private var lastCheckpoint = Date.distantPast
     private let libraryCommit = ArchiveCommit()
-    private var pendingCheckpoint: Task<Void, Never>?
-    private var flushRequested = false
     private let checkpointWriter = RecordingCheckpoint(directory: VoiceStore.directory)
     private let recognizer = CaptionEngine()
     private let audio = AudioCapture()
@@ -139,7 +105,9 @@ final class VoiceStore: ObservableObject {
         selectedModel = CaptionModel(rawValue: UserDefaults.standard.string(forKey: "captionModel") ?? "") ?? .fastConformer
         do {
             try FileManager.default.createDirectory(at: Self.directory, withIntermediateDirectories: true)
-            deletedRecordings = (try? JSONDecoder().decode([Transcript].self, from: Data(contentsOf: trashURL))) ?? []
+            if FileManager.default.fileExists(atPath: trashURL.path) {
+                deletedRecordings = try JSONDecoder().decode([Transcript].self, from: Data(contentsOf: trashURL))
+            }
             if dateLegacyDeletedRecordings() { _ = writeTrash(deletedRecordings) }
             if FileManager.default.fileExists(atPath: historyURL.path) {
                 recordings = try JSONDecoder().decode([Transcript].self, from: Data(contentsOf: historyURL))
@@ -158,14 +126,14 @@ final class VoiceStore: ObservableObject {
             if applyClearedRecordings() { persist(); persistTrash() }
             recoverRecordingCheckpoints()
             recoverTemporaryAudio()
-        } catch { self.error = "Couldn't read saved transcripts: \(error.localizedDescription)" }
+        } catch { libraryCommit.protectUnreadableArchive(); self.error = "Couldn't read saved transcripts: \(error.localizedDescription)" }
         cloudSync.onRestore = { [weak self] recordings, deleted in
             guard let self else { return }
             // Never replace a recording while its audio and captions are changing.
-            let active = self.recordings.first { $0.id == self.activeRecordingID }
-            self.recordings = recordings.filter { $0.id != self.activeRecordingID }
-            if let active { self.recordings.insert(active, at: 0) }
-            self.deletedRecordings = deleted.filter { $0.id != self.activeRecordingID }
+            let local = self.recordings.filter { $0.id == self.activeRecordingID || $0.unfinished == true }
+            let pending = Set(local.map(\.id))
+            self.recordings = local + recordings.filter { !pending.contains($0.id) }
+            self.deletedRecordings = deleted.filter { !pending.contains($0.id) }
             self.dateLegacyDeletedRecordings()
             self.applyClearedRecordings()
             self.persist(); self.persistTrash()
@@ -217,6 +185,11 @@ final class VoiceStore: ObservableObject {
             recordings.sort { $0.date > $1.date }
             if persist() {
                 for url in recovered { RecordingCheckpoint.discard(url) }
+            } else {
+                let pending = Set(recovered.map { $0.deletingPathExtension().lastPathComponent })
+                for index in recordings.indices where pending.contains(recordings[index].id.uuidString) {
+                    recordings[index].unfinished = true
+                }
             }
         }
     }
@@ -303,7 +276,7 @@ final class VoiceStore: ObservableObject {
             status = "Loading captions…"
             try await recognizer.start(model: sessionModel, incremental: true)
             lastSavedID = nil
-            timeline = CaptionTimeline(); captionDisplay.reset(); captionsSkipped = false
+            captionDisplay.reset(); captionsSkipped = false
             let id = UUID()
             pendingID = id
             let name = id.uuidString + ".caf"
@@ -315,12 +288,16 @@ final class VoiceStore: ObservableObject {
             try audio.start(bufferedCaptions: !sessionModel.isLive, audioSink: { [refinementAudio] samples in refinementAudio.enqueue(samples) })
             activeRecordingID = id
             recordings.insert(item, at: 0)
-            lastCheckpoint = Date()
+            let session = LiveCaptionSession(id: id, audio: audio, recorder: refinementAudio,
+                engine: recognizer, writer: checkpointWriter, sentenceCase: sessionModel.usesSentenceCase)
+            liveSession = session
             recordingMeter.update(level: 0, elapsed: 0, hint: "Speak or tap your microphone to test it.")
             text = ""; elapsed = 0; started = Date(); recording = true
             DisplaySleep.prevent(.recording, while: true)
             status = "Listening"
+            loop = Task { [weak self] in await self?.process(session) }
             await liveActivity.start(id: id)
+            guard recording else { return }
             var lastSignal = Date()
             meter = Task { [weak self] in
                 while !Task.isCancelled {
@@ -347,7 +324,6 @@ final class VoiceStore: ObservableObject {
                     try? await Task.sleep(nanoseconds: 100_000_000)
                 }
             }
-            loop = Task { [weak self] in await self?.process() }
         } catch {
             await recognizer.cancel()
             audio.stop()
@@ -367,23 +343,23 @@ final class VoiceStore: ObservableObject {
         }
     }
 
-    private func process() async {
-        do {
-            while recording {
-                if let slice = try audio.takeLatest() { try await consume(slice) }
-                else {
-                    if let update = try await recognizer.poll() { apply(update) }
-                    try await Task.sleep(nanoseconds: 30_000_000)
-                }
+    private func process(_ session: LiveCaptionSession) async {
+        let display = Task {
+            for await frame in session.frames {
+                captionDisplay.apply(frame)
+                if preparingLiveCaptions { preparingLiveCaptions = false }
+                if frame.skipped && !captionsSkipped { captionsSkipped = true }
+                if let issue = frame.issue, issue != error { error = issue }
             }
-            while let tail = try audio.takeLatest(final: true) { try await consume(tail) }
-            apply(try await recognizer.accept([], final: true))
+        }
+        do {
+            try await session.run()
         } catch {
             Logger(subsystem: Bundle.main.bundleIdentifier ?? "com.iscribr.app", category: "capture").error("Capture loop ended: \(error.localizedDescription, privacy: .public)")
             self.error = error.localizedDescription
             stop(reason: "Recognition error")
         }
-        captionDisplay.publish(self)
+        await display.value
         await recognizer.cancel()
         let closedAudio = await refinementAudio.close()
         let audioFailure = refinementAudio.recordingError()
@@ -395,7 +371,12 @@ final class VoiceStore: ObservableObject {
         recordingMeter.update(level: 0, elapsed: elapsed, hint: recordingMeter.reading.hint)
         DisplaySleep.prevent(.recording, while: false)
         let savedID = activeRecordingID
-        await finishCheckpoint()
+        if let item = recordings.first(where: { $0.id == savedID }) {
+            let (snapshot, failure) = await session.finish(item, elapsed: elapsed)
+            updateRecordingSnapshot(snapshot)
+            if let failure, audioFailure == nil { error = failure }
+        }
+        liveSession = nil
         var saved = false
         if audioFailure == nil, closedAudio != nil, let id = savedID,
            let item = recordings.first(where: { $0.id == id }), let name = item.audioFile {
@@ -434,42 +415,8 @@ final class VoiceStore: ObservableObject {
         busy = false
         if saved, let id = lastSavedID { generateNotes(id) }
     }
-    // Keep at most one write in flight. The timeline retains the newest revision
-    // of every other dirty row until the writer drains, including late speaker IDs.
-    private func scheduleCheckpoint(force: Bool = false) {
-        if pendingCheckpoint != nil {
-            if force { flushRequested = true }
-            return
-        }
-        guard let id = activeRecordingID, force || Date().timeIntervalSince(lastCheckpoint) >= 2 else { return }
-        let changes = timeline.takeChanges()
-        let duration = elapsed
-        lastCheckpoint = Date()
-        pendingCheckpoint = Task {
-            defer {
-                pendingCheckpoint = nil
-                if flushRequested {
-                    flushRequested = false
-                    scheduleCheckpoint(force: true)
-                }
-            }
-            do { try await checkpointWriter.record(id, changes: changes, elapsed: duration) }
-            catch {
-                timeline.retryChanges(changes.keys)
-                self.error = "Couldn't save recording checkpoint: " + error.localizedDescription
-            }
-        }
-    }
-
     func flushRecordingProgress() {
-        if recording { scheduleCheckpoint(force: true) }
-    }
-
-    private func finishCheckpoint() async {
-        scheduleCheckpoint(force: true)
-        while let pendingCheckpoint { await pendingCheckpoint.value }
-        guard let id = activeRecordingID, let item = recordings.first(where: { $0.id == id }) else { return }
-        updateRecordingSnapshot(RecordingCheckpoint.snapshot(item, blocks: timeline.blocks, elapsed: elapsed))
+        if recording, let liveSession { Task { await liveSession.flush() } }
     }
 
     private func updateRecordingSnapshot(_ snapshot: Transcript) {
@@ -481,25 +428,8 @@ final class VoiceStore: ObservableObject {
         recordings[index] = recording
         text = snapshot.text
     }
-    private func consume(_ slice: LiveAudioSlice) async throws {
-        if slice.skippedFrames > 0 || slice.restartStream { apply(try await recognizer.skip(to: Double(slice.startFrame) / 16000)) }
-        try await consume(slice.samples)
-    }
-    private func consume(_ samples: [Float]) async throws {
-        apply(try await recognizer.accept(samples))
-        if preparingLiveCaptions { preparingLiveCaptions = false }
-        scheduleCheckpoint()
-    }
-    private func apply(_ result: CaptionResult) {
-        guard !result.lines.isEmpty else { return }
-        if !captionsSkipped, result.lines.contains(where: { $0.id.hasPrefix("catchup-") }) { captionsSkipped = true }
-        let changes = timeline.update(result.lines, sentenceCase: sessionCaptionModel.usesSentenceCase)
-        if changes.visible {
-            captionDisplay.update(from: self, scroll: changes.text, immediately: result.lines.contains { $0.complete })
-        }
-    }
     func copyableCaptionText() -> String {
-        activeRecordingID == nil ? text : timeline.text
+        activeRecordingID == nil ? text : captionDisplay.blocks.map(\.text).joined(separator: "\n")
     }
 
     private nonisolated static func revision(_ source: Transcript, receipt: String) async throws -> String {
@@ -665,21 +595,53 @@ final class VoiceStore: ObservableObject {
         guard let index = recordings.firstIndex(where: { $0.id == id }) else { return }
         recordings[index].generatedTitle = String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(100)); persist()
     }
-    func saveImported(_ transcript: Transcript) {
-        guard !cloudSync.isRecordingCleared(transcript.id) else { return }
-        recordings.removeAll { $0.id == transcript.id }
-        deletedRecordings.removeAll { $0.id == transcript.id }
-        recordings.insert(transcript, at: 0); persist(); persistTrash()
+    func saveImported(_ transcript: Transcript, current: () -> Bool) async throws {
+        func allowed() -> Bool {
+            current() && !cloudSync.isRecordingCleared(transcript.id) &&
+                !deletedRecordings.contains(where: { $0.id == transcript.id })
+        }
+        // Retry a missing upload link without replacing any edits in Recordings.
+        if let existing = recordings.first(where: { $0.id == transcript.id }) {
+            guard allowed(), existing.audioFile == transcript.audioFile, existing.unfinished != true else {
+                throw CaptionError.message("The recording changed. Review it before saving again.")
+            }
+            return
+        }
+        try await libraryCommit.save(historyURL, snapshot: {
+            [transcript] + self.savedLibrary
+        }, finalizing: true, current: {
+            allowed() && !self.recordings.contains(where: { $0.id == transcript.id })
+        })
+        recordings.insert(transcript, at: 0)
+        cloudSync.committed(transcript)
     }
-    @discardableResult func update(_ id: UUID, text: String, cues: [TranscriptCue]? = nil) -> Bool {
+    private func applyEdit(_ id: UUID, text: String, cues: [TranscriptCue]?) -> Bool {
         if generatingNotesID == id { notesAITask?.cancel(); generatingNotesID = nil }
-        guard let index = recordings.firstIndex(where: { $0.id == id }) else { return false }
+        guard let index = recordings.firstIndex(where: { $0.id == id && $0.unfinished != true }) else { return false }
         let old = recordings[index].text
         if recordings[index].originalText == nil { recordings[index].originalText = old }
         recordings[index].text = text
         recordings[index].cues = cues?.isEmpty == false ? cues?.map(\.validatingWordTiming) : nil
         recordings[index].summary = nil
         if !recording && self.text == old { self.text = text }
+        return true
+    }
+    func saveEdit(_ id: UUID, text: String, cues: [TranscriptCue], urgent: Bool) -> Task<Bool, Never> {
+        if urgent {
+            let saved = update(id, text: text, cues: cues)
+            return Task { saved }
+        }
+        guard applyEdit(id, text: text, cues: cues), let item = recordings.first(where: { $0.id == id }),
+              item.unfinished != true else { return Task { false } }
+        return libraryCommit.edit(historyURL, snapshot: { self.savedLibrary }, current: {
+            self.recordings.contains { $0.id == id && $0.text == text && $0.cues == item.cues && $0.unfinished != true }
+        }, committed: {
+            if let latest = self.recordings.first(where: { $0.id == id }) { self.cloudSync.committed(latest) }
+        }, failure: { self.error = "Couldn't save your edits. " + $0.localizedDescription })
+    }
+    @discardableResult func update(_ id: UUID, text: String, cues: [TranscriptCue]? = nil) -> Bool {
+        guard applyEdit(id, text: text, cues: cues), let index = recordings.firstIndex(where: { $0.id == id }),
+              recordings[index].unfinished != true else { return false }
         guard persist(sync: false) else { return false }
         if recordings[index].unfinished != true {
             cloudSync.update(recordings: [recordings[index]], deleted: [])
@@ -705,6 +667,7 @@ final class VoiceStore: ObservableObject {
         elapsed = Double(audio.microphoneSnapshot().convertedFrames) / 16000
         preparingLiveCaptions = false
         recording = false; busy = true; audio.stop(); meter?.cancel()
+        if let liveSession { Task { await liveSession.stop() } }
         recordingMeter.update(level: 0, elapsed: elapsed, hint: recordingMeter.reading.hint)
         status = "Finishing…"
         liveActivity.update(paused: paused, muted: muted, elapsed: elapsed, phase: "Finishing")
@@ -725,7 +688,7 @@ final class VoiceStore: ObservableObject {
     private func discardStoppedRecording(_ id: UUID) -> Bool {
         delete(id)
         guard !recordings.contains(where: { $0.id == id }) else { return false }
-        text = ""; captionDisplay.reset(); timeline = CaptionTimeline(); captionsSkipped = false
+        text = ""; captionDisplay.reset(); captionsSkipped = false
         status = "Ready"
         recordingMeter.update(level: 0, elapsed: 0, hint: RecordingMeter.Reading().hint)
         return true
@@ -841,6 +804,7 @@ final class VoiceStore: ObservableObject {
     }
     private func writeTrash(_ trash: [Transcript]) -> Bool {
         do {
+            try libraryCommit.requireWritable()
             try JSONEncoder().encode(trash).write(to: trashURL, options: .atomic)
             return true
         }
@@ -883,13 +847,15 @@ final class VoiceStore: ObservableObject {
             UserDefaults.standard.set(true, forKey: "bottomNavigation")
             selectedModel = .fastConformer; ambientListening = true
             notesAISettings.enabled = false; notesAISettings.selectedModel = .notesAI; recordings = []; deletedRecordings = []; attemptedNotes = []
-            text = ""; captionDisplay.reset(); timeline = CaptionTimeline(); captionsSkipped = false
+            text = ""; captionDisplay.reset(); captionsSkipped = false
             elapsed = 0; recordingMeter.update(level: 0, elapsed: 0, hint: RecordingMeter.Reading().hint)
             lastSavedID = nil; error = nil
             generatingNotesID = nil; refiningID = nil; refinementStatus = ""; notesAIMessage = ""; status = "Ready"
+            libraryCommit.didReset()
+            await InferenceCoordinator.shared.reset()
             models.didReset(); persist(); persistTrash()
             cloudSync.resumeAfterReset()
-            uploads.resumeCloudAfterReset()
+            uploads.resumeCloudAfterReset(completed: true)
             return true
         } catch { cloudSync.resumeAfterReset(); uploads.resumeCloudAfterReset(); self.error = "Reset couldn't finish: " + error.localizedDescription; return false }
     }
@@ -903,6 +869,7 @@ final class VoiceStore: ObservableObject {
     @discardableResult
     private func persist(sync: Bool = true) -> Bool {
         do {
+            try libraryCommit.requireWritable()
             libraryCommit.invalidate()
             let library = savedLibrary
             try JSONEncoder().encode(library).write(to: historyURL, options: .atomic)
@@ -939,7 +906,11 @@ extension VoiceStore {
             try file.read(into: buffer)
             let samples = Array(UnsafeBufferPointer(start: buffer.floatChannelData![0], count: Int(buffer.frameLength)))
             let turn = samples + [Float](repeating: 0, count: 48000)
-            timeline = CaptionTimeline()
+            var timeline = CaptionTimeline()
+            func apply(_ result: CaptionResult) {
+                _ = timeline.update(result.lines, sentenceCase: sessionCaptionModel.usesSentenceCase)
+            }
+            func consume(_ samples: [Float]) async throws { apply(try await recognizer.accept(samples)) }
             try await recognizer.start(model: .moonshineSmall, incremental: true)
             for offset in stride(from: 0, to: turn.count, by: 1600) { try await consume(Array(turn[offset..<min(offset + 1600, turn.count)])) }
             apply(try await recognizer.skip(to: Double(turn.count * 2) / 16000))

@@ -30,6 +30,24 @@ actor FileTranscriber {
         working = true
         defer { working = false }
         releaseModel(unless: model)
+        // Original media are immutable copies in the app container. Bind new
+        // checkpoints to that copy and to the installed artifact revision.
+        let previous = try FileCheckpointStore.load(checkpointURL, model: model)
+        let attributes = try source.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        let receipt = model.spec?.receipt ?? model.rawValue
+        let modified = attributes.contentModificationDate?.timeIntervalSince1970.bitPattern ?? 0
+        let input = "\(attributes.fileSize ?? -1)|\(modified)|" + receipt
+        let revision = Data(SHA256.hash(data: Data(input.utf8))).base64EncodedString()
+        try previous?.validate(revision: revision)
+        if let previous, previous.inputRevision != nil, previous.nextSample == previous.totalSamples {
+            // A retry of the final archive must not require the model, permission
+            // prompts, or a fresh normalized cache. Preserve silent media tails.
+            let media = try? await AVURLAsset(url: source).load(.duration).seconds
+            let duration = max(Double(previous.totalSamples) / 16000, media.flatMap { $0.isFinite ? $0 : nil } ?? 0)
+            try Task.checkCancellation()
+            await update(0.98, .resume(previous.cues.map(\.text)))
+            return FileTranscriptionProgress(previous).result(duration: duration)
+        }
         if model == .apple {
             let status: SFSpeechRecognizerAuthorizationStatus
             if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
@@ -44,15 +62,6 @@ actor FileTranscriber {
             }
         }
 
-        // Original media are immutable copies in the app container. Bind new
-        // checkpoints to that copy and to the installed artifact revision.
-        let previous = try FileCheckpointStore.load(checkpointURL, model: model)
-        let attributes = try source.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-        let receipt = model.spec?.receipt ?? model.rawValue
-        let modified = attributes.contentModificationDate?.timeIntervalSince1970.bitPattern ?? 0
-        let input = "\(attributes.fileSize ?? -1)|\(modified)|" + receipt
-        let revision = Data(SHA256.hash(data: Data(input.utf8))).base64EncodedString()
-        try previous?.validate(revision: revision)
         let directAudio = recordedPCM ? Self.recordingPCM(source) : nil
         let normalized = directAudio == nil
             ? normalizedCache ?? FileManager.default.temporaryDirectory.appendingPathComponent("upload-" + UUID().uuidString + ".caf")
@@ -98,8 +107,9 @@ actor FileTranscriber {
         let progress = FileTranscriptionProgress(resume)
         await update(min(0.98, resume.fraction), .resume(resume.cues.map(\.text)))
         try Task.checkCancellation()
-        if resume.nextSample == audio.length { return progress.result(duration: duration) }
 
+        if resume.nextSample == audio.length { return progress.result(duration: duration) }
+        try await RuntimeSelection.awaitBatchCapacity()
         let permit = AcceleratorPermit()
         let hardware = await HardwareMonitor.snapshot()
         let coordinator = InferenceCoordinator.shared
@@ -131,8 +141,14 @@ actor FileTranscriber {
             releaseModel()
             retried = true
             guard RuntimeSelection.calibration == nil else { throw RetryOnCPU() }
+            try await RuntimeSelection.awaitBatchCapacity()
             let current = await HardwareMonitor.snapshot()
-            if !permit.invalid, current.active, !current.constrained { await coordinator.reject(model, on: hardware) }
+            if !permit.invalid, current.active, !current.constrained, plan.useGPU || plan.device == .coreMLProvider {
+                await coordinator.reject(model, on: hardware)
+            } else { await coordinator.restrictTemporarily() }
+            guard InferencePolicy.admits(bytes: model.spec?.bytes ?? 0, available: current.availableBytes) else {
+                throw CaptionError.message("Not enough available memory to restart on CPU. Progress was kept.")
+            }
             // Reopen the last committed boundary. The UI replaces, rather than
             // appends to, its previous preview when a session restarts.
             let saved = try FileCheckpointStore.load(checkpointURL, model: model) ?? resume
@@ -149,7 +165,7 @@ actor FileTranscriber {
                         progress: FileTranscriptionProgress, writer: FileCheckpointStore.Writer,
                         update: @escaping @Sendable (Double, PreviewDelta) async -> Void) async throws -> FileTranscription {
         try Task.checkCancellation()
-        try RuntimeSelection.checkPermit()
+        try await RuntimeSelection.atBoundary()
         #if DEBUG
         if RuntimeSelection.plan?.useGPU == true, ProcessInfo.processInfo.arguments.contains("--fail-accelerator") {
             throw RetryOnCPU()
@@ -186,7 +202,7 @@ actor FileTranscriber {
         var progress = progress
         var useOverlap = true
         while progress.state.nextSample < audio.length {
-            try Task.checkCancellation()
+            try await RuntimeSelection.atBoundary()
             let start = progress.state.nextSample
             let end = min(audio.length, start + 16000 * 14)
             let readStart = useOverlap ? max(0, start - context) : start
@@ -259,7 +275,7 @@ actor FileTranscriber {
             audio.framePosition = progress.state.nextSample
             while audio.framePosition < audio.length {
                 try Task.checkCancellation()
-                try RuntimeSelection.checkPermit()
+                try await RuntimeSelection.atBoundary()
                 let end = min(audio.length, audio.framePosition + 16000 * 10)
                 var previousPartial = ""
                 while audio.framePosition < end {
@@ -316,7 +332,7 @@ actor FileTranscriber {
         audio.framePosition = progress.state.nextSample
         while audio.framePosition < audio.length {
             try Task.checkCancellation()
-            try RuntimeSelection.checkPermit()
+            try await RuntimeSelection.atBoundary()
             let start = Double(audio.framePosition) / 16000
             let count = min(16000 * 15, audio.length - audio.framePosition)
             let samples = try Self.read(audio, into: buffer, count: count)

@@ -110,6 +110,26 @@ extension MacStore {
             guard var rule = watcher.folders.first else { throw CaptionError.message("Watch folder wasn't added") }
             rule.model = .whisperTiny; rule.formats = [.txt, .vtt]; watcher.update(rule)
             try FileManager.default.copyItem(at: fixture, to: folder.appendingPathComponent("Meeting.wav"))
+            if ProcessInfo.processInfo.arguments.contains("--fail-final-save-once") {
+                let limit = Date().addingTimeInterval(90)
+                while Date() < limit, !uploads.contains(where: { $0.job.status == .failed }) {
+                    try await Task.sleep(nanoseconds: 100_000_000)
+                }
+                guard let failed = uploads.first(where: { $0.watch?.filename == "Meeting.wav" && $0.job.status == .failed }) else {
+                    throw CaptionError.message("The watched save failure was not observed.")
+                }
+                let checkpoint = Self.directory.appendingPathComponent(failed.id.uuidString + ".checkpoint.json")
+                let audio = Self.directory.appendingPathComponent(failed.id.uuidString + ".audio.caf")
+                let completed = await FileCheckpointStore.complete(checkpoint, model: failed.job.model)
+                let restored = MacStore()
+                report["failed_save_keeps_work"] = completed && FileManager.default.fileExists(atPath: audio.path)
+                    && restored.item(failed.id)?.job.status == .queued && FileManager.default.fileExists(atPath: self.source(failed).path)
+                report["no_export_before_commit"] = !["Meeting.txt", "Meeting.vtt"].contains {
+                    FileManager.default.fileExists(atPath: folder.appendingPathComponent($0).path)
+                }
+                issue = nil
+                enqueue([failed.id])
+            }
             let deadline = Date().addingTimeInterval(90)
             while Date() < deadline, !FileManager.default.fileExists(atPath: folder.appendingPathComponent("Meeting.vtt").path) { try await Task.sleep(for: .milliseconds(100)) }
             report["watch_exports_same_basename"] = FileManager.default.fileExists(atPath: folder.appendingPathComponent("Meeting.txt").path) && FileManager.default.fileExists(atPath: folder.appendingPathComponent("Meeting.vtt").path)

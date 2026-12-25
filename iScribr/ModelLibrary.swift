@@ -660,6 +660,7 @@ final class ModelLibrary: ObservableObject {
         let title = model.title
         do {
             try FileManager.default.removeItem(at: ModelCatalog.directory(model))
+            Task { await InferenceCoordinator.shared.invalidate(model) }
             if model.spec?.neuralEngineFiles != nil { Task { await SenseVoiceNeuralCache.shared.evict() } }
             if model.isLinked, UserDefaults.standard.string(forKey: "uploadModel") == model.id {
                 UserDefaults.standard.removeObject(forKey: "uploadModel")

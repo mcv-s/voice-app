@@ -10,7 +10,34 @@ import Glibc
 @MainActor
 final class ArchiveCommit {
     private var revision: UInt64 = 0
+    private var readFailed = false
+
+    /// A failed launch read must not turn the next edit or Quit into an
+    /// empty replacement archive. Only an explicit local reset clears this.
+    func protectUnreadableArchive() { readFailed = true; cancelPending() }
+    func didReset() { cancelPending(); readFailed = false }
+    func requireWritable() throws {
+        if readFailed { throw CocoaError(.fileReadCorruptFile) }
+    }
     private var pending: Task<Void, Never>?
+
+    /// Invalidate an older snapshot as soon as the editor mutates its row.
+    /// Acknowledgement belongs to this exact revision of the editor.
+    func edit<Value: Encodable & Sendable>(_ url: URL, snapshot: @escaping () -> Value,
+                                            current: @escaping () -> Bool,
+                                            committed: @escaping () -> Void,
+                                            failure: @escaping (Error) -> Void) -> Task<Bool, Never> {
+        invalidate()
+        return Task {
+            do {
+                try await save(url, snapshot: snapshot, current: current)
+                guard current() else { return false }
+                committed()
+                return true
+            } catch is CancellationError { return false }
+            catch { failure(error); return false }
+        }
+    }
 
     // For derived sync indexes only. The archive containing the user's data
     // is already durable and can reconstruct this index on launch.
@@ -45,6 +72,7 @@ final class ArchiveCommit {
                                            finalizing: Bool = false,
                                            current: () -> Bool) async throws {
         while current() {
+            try requireWritable()
             try Task.checkCancellation()
             let expected = revision
             let value = try snapshot()

@@ -38,6 +38,36 @@ enum FileCheckpointTests {
             } catch is CaptionError {}
         }
         try empty.validate(revision: "legacy")
+        let index = revised.appendingPathComponent("index.json")
+        let firstHead = try Data(contentsOf: index)
+        let secondPart = revised.appendingPathComponent("part-2.json")
+        let versionedWriter = try FileCheckpointStore.Writer(revised, resume: restored, segmented: true)
+        try versionedPass.commit([last], through: 64_000, writer: versionedWriter)
+        let lastHead = try Data(contentsOf: index)
+        // Recreate a process exit after writing the segment, before publishing the index.
+        try firstHead.write(to: index, options: .atomic)
+        let prefix = try FileCheckpointStore.load(revised, model: .whisper)!
+        precondition(prefix.nextSample == 16_000 && prefix.cues == [first])
+        try lastHead.write(to: index, options: .atomic)
+        try Data("{".utf8).write(to: secondPart)
+        let partial = try FileCheckpointStore.load(revised, model: .whisper)!
+        let partialPosition = try FileCheckpointStore.position(revised, model: .whisper)!
+        precondition(partialPosition.nextSample == 16_000 && partial.cues == [first])
+        let retryWriter = try FileCheckpointStore.Writer(revised, resume: partial, segmented: true)
+        var retry = FileTranscriptionProgress(partial)
+        try retry.commit([last], through: 64_000, writer: retryWriter)
+        let recovered = try FileCheckpointStore.load(revised, model: .whisper)!
+        precondition(recovered.cues == [first, last] && recovered.nextSample == 64_000 && recovered.committedWindows == 2)
+        try files.removeItem(at: secondPart)
+        let missing = try FileCheckpointStore.load(revised, model: .whisper)!
+        precondition(missing.nextSample == 16_000 && missing.cues == [first])
+        try files.removeItem(at: revised.appendingPathComponent("part-1.json"))
+        do {
+            _ = try FileCheckpointStore.load(revised, model: .whisper)
+            preconditionFailure("An interior gap cannot be recovered by dropping the tail")
+        } catch {}
+        print("PASS: versioned index, unpublished tail, missing or truncated last segment, retry, interior gap")
+
         let journalWriter = try FileCheckpointStore.Writer(journal, resume: empty, segmented: true)
         var progress = FileTranscriptionProgress(empty)
         try progress.commit([first], through: 16_000, language: "en", writer: journalWriter)

@@ -577,9 +577,9 @@ struct TranscriptPage: View {
                         if !store.notesAIMessage.isEmpty && store.generatingNotesID == nil {
                             Text(store.notesAIMessage).font(.caption).foregroundColor(.secondary)
                         }
-                        TranscriptTextArea(text: item.text, cues: item.cues ?? [], playback: playback, editable: store.activeRecordingID != id) { text, cues in
-                            store.update(id, text: text, cues: cues)
-                        }.frame(maxWidth: .infinity, alignment: .leading)
+                        TranscriptTextArea(text: item.text, cues: item.cues ?? [], playback: playback, editable: store.activeRecordingID != id && item.unfinished != true) { text, cues, urgent in
+                            store.saveEdit(id, text: text, cues: cues, urgent: urgent)
+                        }.id(id).frame(maxWidth: .infinity, alignment: .leading)
                         if let original = item.originalText {
                             DisclosureGroup("Original live text") { Text(original).font(.body).textSelection(.enabled).padding(.top, 8) }
                         }

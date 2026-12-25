@@ -321,8 +321,13 @@ struct UploadDetailView: View {
             playback.stop()
             queue.enqueue([id])
         }
-        if ModelCatalog.installed(job.model) { start() }
-        else { store.models.download(job.model, completion: start) }
+        if ModelCatalog.installed(job.model) { start(); return }
+        Task {
+            let ready = await FileCheckpointStore.complete(queue.checkpointURL(id), model: job.model)
+            guard queue.job(id)?.model == job.model else { return }
+            if ready { start() }
+            else { store.models.download(job.model, completion: start) }
+        }
     }
 
     @ViewBuilder private func reviewActions(_ job: UploadJob, transcript: Transcript) -> some View {
@@ -334,9 +339,9 @@ struct UploadDetailView: View {
     private func reviewText(_ transcript: Transcript) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Transcript").font(.headline)
-            TranscriptTextArea(text: transcript.text, cues: transcript.cues ?? [], playback: playback) { text, cues in
-                queue.update(id, cues: cues, text: text)
-            }.frame(maxWidth: .infinity, alignment: .leading)
+            TranscriptTextArea(text: transcript.text, cues: transcript.cues ?? [], playback: playback) { text, cues, urgent in
+                queue.saveEdit(id, text: text, cues: cues, urgent: urgent)
+            }.id(id).frame(maxWidth: .infinity, alignment: .leading)
             if let previous = transcript.originalText { DisclosureGroup("Previous transcription") { Text(previous).textSelection(.enabled).font(.body) } }
         }
     }

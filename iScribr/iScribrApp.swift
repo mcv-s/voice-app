@@ -15,7 +15,7 @@ struct iScribrApp: App {
                 .modifier(PortraitFlip())
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
                     InferenceCalibration.shared.cancel()
-                    Task { await SenseVoiceNeuralCache.shared.evict() }
+                    Task { await InferenceCoordinator.shared.restrictTemporarily(); await SenseVoiceNeuralCache.shared.evict() }
                 }
                 .onChange(of: scenePhase) { phase in
                     if phase != .active { InferenceCalibration.shared.cancel(); store.flushRecordingProgress() }

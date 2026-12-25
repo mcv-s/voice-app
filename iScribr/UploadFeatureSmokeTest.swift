@@ -22,6 +22,23 @@ extension VoiceStore {
             let batch = await uploads.importFiles([video, fixture], model: .whisperTiny, enqueue: true)
             report["multiple_files_wait_in_queue"] = batch.count == 2 && batch.allSatisfy { uploads.job($0)?.status == .queued }
             uploads.enqueue([id]); uploads.togglePause()
+            let inject = ProcessInfo.processInfo.arguments.contains("--fail-final-save-once")
+            if inject {
+                let timeout = Date().addingTimeInterval(120)
+                while Date() < timeout, !uploads.jobs.contains(where: { $0.status == .failed }) {
+                    try await Task.sleep(nanoseconds: 100_000_000)
+                }
+                guard let failed = uploads.jobs.first(where: { (single + batch).contains($0.id) && $0.status == .failed }) else {
+                    throw CaptionError.message("The upload save failure was not observed.")
+                }
+                let checkpoint = uploads.checkpointURL(failed.id)
+                let complete = await FileCheckpointStore.complete(checkpoint, model: failed.model)
+                let restored = UploadQueue()
+                report["failed_save_keeps_work"] = complete && restored.job(failed.id)?.status == .queued &&
+                    FileManager.default.fileExists(atPath: uploads.source(failed).path)
+                uploads.issue = nil
+                uploads.enqueue([failed.id])
+            }
             let limit = Date().addingTimeInterval(240)
             while Date() < limit, uploads.jobs.contains(where: { $0.status == .queued || $0.status == .transcribing }) {
                 try await Task.sleep(nanoseconds: 250_000_000)
@@ -47,6 +64,15 @@ extension VoiceStore {
             let text = cues.isEmpty ? transcript.text + " Reviewed." : cues.map(\.text).joined(separator: "\n")
             uploads.update(id, cues: cues, text: text)
             report["edits_preserve_caption_timing"] = uploads.job(id)?.transcript?.cues?.first?.start == transcript.cues?.first?.start && uploads.job(id)?.transcript?.text.contains("Reviewed.") == true
+            if inject {
+                do {
+                    try await uploads.saveToNotes([id])
+                    throw CaptionError.message("Expected a failed recording library commit.")
+                } catch let error as CocoaError where error.code == .fileWriteOutOfSpace {
+                    report["no_link_before_library_commit"] = uploads.job(id)?.savedNoteID == nil &&
+                        !recordings.contains(where: { $0.id == id })
+                }
+            }
             try await uploads.saveToNotes([id]); try await uploads.saveToNotes([id])
             report["save_notes_is_idempotent"] = recordings.filter { $0.id == id }.count == 1
             if let saved = recordings.first(where: { $0.id == id }), let audio = audioURL(for: saved) {
