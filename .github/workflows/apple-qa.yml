@@ -12,8 +12,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  portable:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: swift --version
+      - run: bash scripts/test-adaptive.sh
+
   regressions:
-    runs-on: macos-26
+    runs-on: macos-15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -32,7 +44,9 @@ jobs:
       fail-fast: false
       matrix:
         platform: [macOS, iOS]
-    runs-on: macos-26
+    runs-on: macos-15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -52,16 +66,21 @@ jobs:
             -configuration Debug -destination 'platform=macOS,arch=arm64' \
             -derivedDataPath build/mac CODE_SIGNING_ALLOWED=NO build
       - name: Prepare iOS frameworks
+        id: ios
         if: matrix.platform == 'iOS'
         run: |
           bash scripts/setup-sherpa.sh
           bash scripts/setup-llama.sh
           python3 scripts/prepare-framework-privacy.py
-      - name: Build for iPhone and Simulator
+      - name: Build for iPhone
         if: matrix.platform == 'iOS'
         run: |
-          for sdk in iphoneos iphonesimulator; do
-            xcodebuild -quiet -project iScribr.xcodeproj -scheme iScribr \
-              -configuration Debug -sdk "$sdk" -derivedDataPath "build/$sdk" \
-              ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO build
-          done
+          xcodebuild -quiet -project iScribr.xcodeproj -scheme iScribr \
+            -configuration Debug -destination 'generic/platform=iOS' -derivedDataPath build/iphoneos \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO build
+      - name: Build for Simulator
+        if: ${{ !cancelled() && steps.ios.outcome == 'success' }}
+        run: |
+          xcodebuild -quiet -project iScribr.xcodeproj -scheme iScribr \
+            -configuration Debug -destination 'generic/platform=iOS Simulator' -derivedDataPath build/iphonesimulator \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO build
