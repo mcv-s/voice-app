@@ -8,6 +8,7 @@ import os
 
 // Batch models decode bounded audio windows for both files and live captions.
 actor OfflineRecognizer {
+    private var waveform: WaveformRecognizer?
     private var loadedModel: CaptionModel?
     private var native: (model: CaptionModel, engine: NativeTransducer)?
 
@@ -71,7 +72,9 @@ actor OfflineRecognizer {
     }
 
     func prepareBuffered(model: CaptionModel) async throws {
-        if model.usesCoreMLTransducer {
+        if model.spec?.family == "waveformCTC" {
+            if waveform == nil { waveform = try WaveformRecognizer(model) }
+        } else if model.usesCoreMLTransducer {
             _ = try await nativeEngine(for: model)
         } else if model.spec?.family == "whisper" {
             let whisper = TranscriptRefiner()
@@ -107,6 +110,11 @@ actor OfflineRecognizer {
     func decodeWindow(_ samples: [Float], model: CaptionModel) async throws -> String {
         try Task.checkCancellation()
         try RuntimeSelection.checkPermit()
+        if model.spec?.family == "waveformCTC" {
+            if waveform == nil { waveform = try WaveformRecognizer(model) }
+            guard let waveform else { throw CaptionError.message("Missing waveform recognizer.") }
+            return try waveform.transcribe(samples)
+        }
         if model.usesCoreMLTransducer {
             let native = try await nativeEngine(for: model)
             native.reset()
@@ -342,5 +350,42 @@ final class NativeTransducer {
         }
         if streaming { return speech.compactMap { tokenizer.rawToken(for: $0) }.joined().replacingOccurrences(of: "▁", with: " ") }
         return tokenizer.decode(ids: speech)
+    }
+}
+
+import WaveformRuntime
+
+/// Owned exclusively by OfflineRecognizer. No pointers outlive an inference.
+private final class WaveformRecognizer {
+    private let vocabulary: SpeechVocabulary
+    private let handle: UnsafeMutablePointer<WaveformSession>
+
+    init(_ model: CaptionModel) throws {
+        let tokenizer = try ModelCatalog.file(model, role: "tokenizer")
+        vocabulary = try SpeechVocabulary(ctc: Data(contentsOf: tokenizer))
+        let url = try ModelCatalog.file(model, role: "model")
+        let plan = RuntimeSelection.local(.waveform, work: .live)
+        guard let engine = WaveformOpen(url.path, plan.threads) else {
+            throw CaptionError.message("Could not load the waveform speech model.")
+        }
+        handle = engine
+    }
+    deinit { WaveformClose(handle) }
+
+    func transcribe(_ samples: [Float]) throws -> String {
+        guard !samples.isEmpty else { return "" }
+        var audio = samples
+        if audio.count < 640 { audio += repeatElement(0, count: 640 - audio.count) }
+        if audio.count % 320 == 160 { audio.append(0) }
+        var ids = [Int64](repeating: 0, count: audio.count / 160 + 32)
+        let count = audio.withUnsafeBufferPointer { input in
+            ids.withUnsafeMutableBufferPointer { output in
+                WaveformDecode(handle, input.baseAddress, input.count, output.baseAddress, output.count)
+            }
+        }
+        guard count >= 0 else { throw CaptionError.message("Waveform transcription failed. Saved progress was kept.") }
+        try Task.checkCancellation()
+        return try vocabulary.decode(ids.prefix(Int(count)).map { Int($0) }, ctc: true)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

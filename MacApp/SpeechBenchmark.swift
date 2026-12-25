@@ -46,21 +46,28 @@ enum SpeechBenchmark {
                 guard let model = CaptionModel(rawValue: String(id)), ModelCatalog.installed(model) else {
                     throw CaptionError.message("Missing benchmark weights for \(id)")
                 }
-                if model.spec?.family == "unifiedCoreML" {
+                if model.spec?.family == "unifiedCoreML" || model.spec?.family == "cachedRNNT" {
                     let file = try AVAudioFile(forReading: root.appendingPathComponent("clip-1.wav"))
                     let engine = CaptionEngine()
-                    try await engine.start(model: model)
+                    let streaming = model.spec?.family == "cachedRNNT"
+                    let started = process.systemUptime
+                    try await engine.start(model: model, incremental: streaming)
+                    var finalized: [RecognitionLine] = []
+                    var firstPartial: Double?
                     guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 4096) else {
                         throw CaptionError.message("Failed to allocate streaming benchmark audio.")
                     }
                     while file.framePosition < file.length {
                         let samples = try FileTranscriber.read(file, into: buffer, count: min(4096, file.length - file.framePosition))
-                        _ = try await engine.accept(samples)
+                        let batch = try await engine.accept(samples)
+                        if firstPartial == nil && !batch.lines.isEmpty { firstPartial = process.systemUptime - started }
+                        if streaming { finalized.append(contentsOf: batch.lines.filter(\.complete)) }
                     }
                     let live = try await engine.accept([], final: true)
-                    let error = wordError(live.text, repeats: 1)
-                    let ok = error < 0.35 && !live.lines.isEmpty
-                    records.append(["model": String(id), "trial": "stream", "word_error_rate": error, "pass": ok])
+                    finalized += live.lines
+                    let error = wordError(finalized.map(\.text).joined(separator: " "), repeats: 1)
+                    let ok = error < 0.35 && !finalized.isEmpty
+                    records.append(["model": String(id), "trial": "stream", "first_text": firstPartial ?? -1, "elapsed": process.systemUptime - started, "word_error_rate": error, "pass": ok])
                     passed = passed && ok
                     await engine.cancel()
                 }

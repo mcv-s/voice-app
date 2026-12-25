@@ -57,7 +57,7 @@ final class InferenceCalibration {
 
     func schedule(_ model: CaptionModel) {
         guard RuntimeSelection.mode == .automatic,
-              [.sherpa, .whisper, .crisp, .coreML].contains(RuntimeSelection.runtime(for: model)) else { return }
+              [.sherpa, .waveform, .whisper, .crisp, .coreML].contains(RuntimeSelection.runtime(for: model)) else { return }
         let previous = task
         previous?.cancel()
         let token = UUID()

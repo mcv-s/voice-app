@@ -83,7 +83,8 @@ enum RuntimeSelection {
         switch model.spec?.family {
         case "moonshine", nil: return .managed
         case "whisper": return .whisper
-        case "parakeetEOU", "tdtCoreML", "unifiedCoreML": return .coreML
+        case "waveformCTC": return .waveform
+        case "cachedRNNT", "parakeetEOU", "tdtCoreML", "unifiedCoreML": return .coreML
         case "crispasr": return .crisp
         case "llm": return .llama
         default: return .sherpa

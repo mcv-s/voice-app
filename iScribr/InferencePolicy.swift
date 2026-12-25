@@ -1,7 +1,7 @@
 import Foundation
 
 enum InferenceWork: String, Codable, Sendable { case live, file, notes }
-enum InferenceRuntime: String, Codable, Sendable { case sherpa, coreML, whisper, llama, crisp, managed }
+enum InferenceRuntime: String, Codable, Sendable { case sherpa, waveform, coreML, whisper, llama, crisp, managed }
 enum ExecutionDevice: String, Codable, Sendable { case cpu, metal, neuralAndCPU, gpuAndCPU, all, coreMLProvider, managed }
 enum InferenceMode: String, Sendable { case legacy, observe, automatic }
 

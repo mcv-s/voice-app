@@ -4,6 +4,7 @@ import Speech
 actor CaptionEngine {
     private var sherpa: StreamingRecognizer?
     private var moonshine: MoonshineRecognizer?
+    private var recurrent: CachedSpeechStream?
     private var unified: UnifiedStream?
     private var eou: ParakeetEOURecognizer?
     private var buffered: BufferedCaptionRecognizer?
@@ -31,6 +32,8 @@ actor CaptionEngine {
         } else if model == .parakeetEOU {
             let engine = ParakeetEOURecognizer(); eou = engine
             try await engine.start(model: model)
+        } else if model.spec?.family == "cachedRNNT" {
+            recurrent = try await CachedSpeechStream(model: model, streaming: incremental)
         } else if model.spec?.family == "unifiedCoreML" {
             unified = try await UnifiedStream(model: model)
         } else if model.isLive {
@@ -46,6 +49,7 @@ actor CaptionEngine {
         acceptedEnd += Double(samples.count) / 16000
         let result: CaptionResult
         if let moonshine { result = try await moonshine.accept(samples, final: final, incremental: incremental) }
+        else if let recurrent { result = try await recurrent.accept(samples, final: final, incremental: incremental) }
         else if let unified { result = try await unified.accept(samples, final: final, incremental: incremental) }
         else if let eou { result = try await eou.accept(samples, final: final, incremental: incremental) }
         else if let sherpa { result = try await sherpa.accept(samples, final: final, incremental: incremental) }
@@ -102,6 +106,7 @@ actor CaptionEngine {
         else if let sherpa { try await sherpa.start(model: model) }
         else if let eou { try await eou.resetStream() }
         else if let unified { await unified.reset() }
+        else if let recurrent { await recurrent.reset() }
         else if let buffered { await buffered.reset() }
         else { try await apple.start(incremental: incremental) }
     }
@@ -112,6 +117,7 @@ actor CaptionEngine {
         else if let sherpa { try await sherpa.start(model: model) }
         else if let eou { try await eou.resetStream() }
         else if let unified { await unified.reset() }
+        else if let recurrent { await recurrent.reset() }
         else if let buffered { await buffered.reset() }
         else { try await apple.start() }
     }
@@ -120,7 +126,7 @@ actor CaptionEngine {
         return nil
     }
     func cancel() async {
-        sherpa = nil; moonshine = nil; eou = nil; unified = nil; buffered = nil
+        sherpa = nil; moonshine = nil; eou = nil; recurrent = nil; unified = nil; buffered = nil
         history = []; epochLines = []; livePartial = nil
         await apple.cancel()
     }

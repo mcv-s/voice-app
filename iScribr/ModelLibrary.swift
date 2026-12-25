@@ -68,7 +68,7 @@ struct CaptionModel: RawRepresentable, CaseIterable, Identifiable, Codable, Hash
 
     static func linked(_ id: UUID) -> Self { Self(id: "linked-" + id.uuidString) }
     var isLinked: Bool { rawValue.hasPrefix("linked-") }
-    var isFileOnly: Bool { isLinked || self == .cohereTranscribe2 || self == .cohereTranscribe2Nano }
+    var isFileOnly: Bool { self == .graniteTurbo || isLinked || self == .cohereTranscribe2 || self == .cohereTranscribe2Nano }
 
     static let zipformer = Self(id: "zipformer")
     static let apple = Self(id: "apple")
@@ -83,6 +83,8 @@ struct CaptionModel: RawRepresentable, CaseIterable, Identifiable, Codable, Hash
     static let parakeet110 = Self(id: "parakeet110")
     static let parakeetUnified = Self(id: "parakeetUnified")
     static let parakeetV2 = Self(id: "parakeetV2")
+    static let graniteTurbo = Self(id: "graniteTurbo")
+    static let nemotron35 = Self(id: "nemotron35")
     static let xasr = Self(id: "xasr")
     static let nemotronUnified = Self(id: "nemotronUnified")
     static let parakeetV3 = Self(id: "parakeetV3")
@@ -107,7 +109,7 @@ struct CaptionModel: RawRepresentable, CaseIterable, Identifiable, Codable, Hash
     private static let builtIn: [Self] = [
         .zipformer, .apple, .moonshineSmall, .moonshineMedium, .moonshineTiny,
         .parakeetEOU, .zipformerKroko, .fastConformer, .fastConformerCTC, .nemotron,
-        .parakeet110, .parakeetUnified, .parakeetV2, .parakeetV3, .parakeetRedux, .nemotronUnified, .xasr,
+        .parakeet110, .parakeetUnified, .parakeetV2, .parakeetV3, .parakeetRedux, .nemotronUnified, .xasr, .graniteTurbo, .nemotron35,
         .senseVoice, .qwen, .notesAI, .notesQwenSmall, .notesQwenLarge,
         .speakers, .whisperTiny, .whisperBase, .whisperBaseFull, .whisperSmall,
         .whisperMedium, .whisperLarge, .whisperTurbo, .distilSmall, .cohereTranscribe2,
@@ -130,11 +132,15 @@ struct CaptionModel: RawRepresentable, CaseIterable, Identifiable, Codable, Hash
         }
         return HardwareMonitor.neural ? alternative : original
     }
+    var supportsSecondPass: Bool {
+        guard isSupported, !isLinked, let family = spec?.family else { return false }
+        return ["waveformCTC", "whisper", "offlineTransducer", "zipformerOffline", "tdtCoreML", "unifiedCoreML", "offlineCTC"].contains(family)
+    }
     var usesCoreMLTransducer: Bool { spec?.family == "tdtCoreML" || spec?.family == "unifiedCoreML" }
     var title: String { self == .zipformer ? "Zipformer · original" : self == .apple ? "Apple Speech" : spec?.title ?? rawValue }
     var details: String { self == .apple ? "On-device only. Requires Apple's installed English language resources." : spec?.detail ?? "" }
     var isLive: Bool { self == .zipformer || self == .apple || spec?.live == true }
-    var isSupported: Bool { if self == .parakeetEOU || self == .nemotronUnified { if #available(iOS 17, *) { return true }; return false }; return true }
+    var isSupported: Bool { if self == .parakeetEOU || self == .nemotronUnified || self == .nemotron35 { if #available(iOS 17, *) { return true }; return false }; return true }
     var usesSentenceCase: Bool { self == .zipformer || [.fastConformer, .fastConformerCTC, .nemotron, .parakeetEOU].contains(self) }
     var isNotesAI: Bool { self == .notesAI || self == .notesQwenSmall || self == .notesQwenLarge }
     var isSpeechModel: Bool { !isNotesAI && self != .speakers }

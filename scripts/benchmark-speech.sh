@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 mkdir -p build
 qa=$(mktemp -d "$PWD/build/benchmark.XXXXXX")
 export ISCRIBR_QA_DIRECTORY="$qa"
-export QA_MODELS="${QA_MODELS:-zipformerKroko whisperTiny xasr parakeetV3CoreML nemotronUnified}"
+export QA_MODELS="${QA_MODELS:-zipformerKroko whisperTiny xasr parakeetV3CoreML nemotronUnified graniteTurbo nemotron35}"
 read -ra models <<< "$QA_MODELS"
 python3 scripts/cache-models.py "${models[@]}"
 export QA_MODELS="${QA_MODELS/parakeetV3CoreML/parakeetV3}"

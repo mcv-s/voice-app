@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Only offer Core ML EP calibration if both sides of the Sherpa link support it."""
-import pathlib, plistlib, subprocess, sys
+import hashlib, pathlib, plistlib, subprocess, sys, shutil
 
 root = pathlib.Path("Frameworks")
 symbol = "_OrtSessionOptionsAppendExecutionProvider_CoreML"
@@ -12,6 +12,19 @@ def symbols(path):
 def probe(sdk, sherpa, ort):
     directory = root/"Capabilities"/sdk
     directory.mkdir(parents=True, exist_ok=True)
+    # Pin the stable v18 C ABI. Both platforms already link a newer ORT.
+    module = directory/"WaveformRuntime"
+    module.mkdir(exist_ok=True)
+    header = module/"onnxruntime_c_api.h"
+    digest = "1e12ca259f96f6311bc7a4f66d8c61a7c158eeb1c341dd39be9dd1ebf1ef5b75"
+    if not header.exists() or hashlib.sha256(header.read_bytes()).hexdigest() != digest:
+        subprocess.run(["curl","-fsSL","--retry","3",
+            "https://raw.githubusercontent.com/microsoft/onnxruntime/v1.18.1/include/onnxruntime/core/session/onnxruntime_c_api.h",
+            "-o",str(header)],check=True)
+        if hashlib.sha256(header.read_bytes()).hexdigest() != digest:
+            raise RuntimeError("Unexpected ONNX Runtime header")
+    shutil.copyfile(pathlib.Path(__file__).with_name("WaveformRuntime.h"),module/"WaveformRuntime.h")
+    (module/"module.modulemap").write_text('module WaveformRuntime [system] { header "WaveformRuntime.h" export * }\n')
     marker = directory/"module.modulemap"
     marker.unlink(missing_ok=True)
     try:
