@@ -83,6 +83,7 @@ struct CaptionModel: RawRepresentable, CaseIterable, Identifiable, Codable, Hash
     static let parakeet110 = Self(id: "parakeet110")
     static let parakeetUnified = Self(id: "parakeetUnified")
     static let parakeetV2 = Self(id: "parakeetV2")
+    static let xasr = Self(id: "xasr")
     static let nemotronUnified = Self(id: "nemotronUnified")
     static let parakeetV3 = Self(id: "parakeetV3")
     static let parakeetRedux = Self(id: "parakeetRedux")
@@ -106,7 +107,7 @@ struct CaptionModel: RawRepresentable, CaseIterable, Identifiable, Codable, Hash
     private static let builtIn: [Self] = [
         .zipformer, .apple, .moonshineSmall, .moonshineMedium, .moonshineTiny,
         .parakeetEOU, .zipformerKroko, .fastConformer, .fastConformerCTC, .nemotron,
-        .parakeet110, .parakeetUnified, .parakeetV2, .parakeetV3, .parakeetRedux, .nemotronUnified,
+        .parakeet110, .parakeetUnified, .parakeetV2, .parakeetV3, .parakeetRedux, .nemotronUnified, .xasr,
         .senseVoice, .qwen, .notesAI, .notesQwenSmall, .notesQwenLarge,
         .speakers, .whisperTiny, .whisperBase, .whisperBaseFull, .whisperSmall,
         .whisperMedium, .whisperLarge, .whisperTurbo, .distilSmall, .cohereTranscribe2,

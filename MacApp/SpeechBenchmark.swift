@@ -40,6 +40,8 @@ enum SpeechBenchmark {
         var records = [[String: Any]]()
         var passed = true
         do {
+            let hardware = await HardwareMonitor.snapshot()
+            print("Core ML provider linked", RuntimeSelection.coreMLProvider, "Neural Engine", hardware.neural, "Metal", hardware.metal)
             for id in (process.environment["QA_MODELS"] ?? "zipformerKroko").split(separator: " ") {
                 guard let model = CaptionModel(rawValue: String(id)), ModelCatalog.installed(model) else {
                     throw CaptionError.message("Missing benchmark weights for \(id)")
@@ -94,6 +96,21 @@ enum SpeechBenchmark {
                     ]
                     records.append(record)
                     passed = passed && ok
+                    if trial == 1, model == .zipformerKroko,
+                       let candidate = await InferenceCoordinator.shared.options(model, on: hardware).first(where: { $0.device == .coreMLProvider }) {
+                        let probe = FileTranscriber(reusesModels: true)
+                        let clock = process.systemUptime
+                        do {
+                            let accelerated = try await RuntimeSelection.$calibration.withValue(candidate) {
+                                try await probe.transcribe(source, model: model) { _, _ in }
+                            }
+                            let matches = accelerated.text == result.text
+                            records.append(["model": String(id), "trial": "ort_coreml_request", "elapsed": process.systemUptime - clock,
+                                            "equivalent": matches, "word_error_rate": wordError(accelerated.text, repeats: 1)])
+                        } catch {
+                            records.append(["model": String(id), "trial": "ort_coreml_request", "rejected": true])
+                        }
+                    }
                 }
             }
         } catch {

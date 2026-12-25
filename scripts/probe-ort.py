@@ -33,7 +33,10 @@ def library(package, simulator):
     for item in plistlib.loads((path/"Info.plist").read_bytes())["AvailableLibraries"]:
         if (item["SupportedPlatform"] == "ios" and "arm64" in item["SupportedArchitectures"]
             and (item.get("SupportedPlatformVariant") == "simulator") == simulator):
-            return path/item["LibraryIdentifier"]/item["LibraryPath"]
+            binary = path/item["LibraryIdentifier"]/item.get("BinaryPath", item["LibraryPath"])
+            if binary.suffix == ".framework":
+                return binary/binary.stem
+            return binary
     raise ValueError("Missing iOS slice in "+package)
 
 if sys.argv[1] == "macosx":

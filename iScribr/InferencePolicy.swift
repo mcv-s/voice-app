@@ -65,7 +65,7 @@ enum InferencePolicy {
             if runtime == .llama && h.metal && work == .notes {
                 result.insert(ExecutionPlan(device: .metal, threads: cpu.threads), at: 0)
             }
-            if runtime == .sherpa && coreMLProvider && h.neural && work == .file {
+            if runtime == .sherpa && coreMLProvider && (h.neural || h.metal) && work == .file {
                 result.append(ExecutionPlan(device: .coreMLProvider, threads: base))
             }
             if work == .file {
