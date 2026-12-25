@@ -1,0 +1,67 @@
+name: Apple QA
+
+on:
+  push:
+    branches: [codex/reliable-saves-adaptive-inference]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apple-qa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  regressions:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: bash scripts/test-adaptive.sh
+      - run: bash scripts/test-exports.sh
+        if: ${{ !cancelled() }}
+      - run: bash scripts/test-icloud-sync.sh
+        if: ${{ !cancelled() }}
+      - run: bash scripts/test-share-inbox.sh
+        if: ${{ !cancelled() }}
+
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [macOS, iOS]
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: xcodebuild -version
+      - name: Prepare shared speech frameworks
+        run: |
+          bash scripts/setup-whisper.sh
+          bash scripts/setup-moonshine.sh
+          bash scripts/setup-crispasr.sh
+      - name: Build native Mac app
+        if: matrix.platform == 'macOS'
+        run: |
+          bash scripts/setup-mac-runtimes.sh
+          xcodebuild -quiet -project iScribrMac.xcodeproj -scheme iScribrMac \
+            -configuration Debug -destination 'platform=macOS,arch=arm64' \
+            -derivedDataPath build/mac CODE_SIGNING_ALLOWED=NO build
+      - name: Prepare iOS frameworks
+        if: matrix.platform == 'iOS'
+        run: |
+          bash scripts/setup-sherpa.sh
+          bash scripts/setup-llama.sh
+          python3 scripts/prepare-framework-privacy.py
+      - name: Build for iPhone and Simulator
+        if: matrix.platform == 'iOS'
+        run: |
+          for sdk in iphoneos iphonesimulator; do
+            xcodebuild -quiet -project iScribr.xcodeproj -scheme iScribr \
+              -configuration Debug -sdk "$sdk" -derivedDataPath "build/$sdk" \
+              ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO build
+          done
