@@ -12,6 +12,29 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  speech:
+    runs-on: macos-15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare speech engines
+        run: |
+          bash scripts/setup-whisper.sh
+          bash scripts/setup-moonshine.sh
+          bash scripts/setup-crispasr.sh
+          bash scripts/setup-mac-runtimes.sh
+      - run: bash scripts/benchmark-speech.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: speech-metrics
+          path: build/benchmark.*/metrics.json
+          if-no-files-found: error
+
   portable:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

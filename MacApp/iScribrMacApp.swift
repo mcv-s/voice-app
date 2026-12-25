@@ -43,6 +43,12 @@ struct iScribrMacApp: App {
 final class MacAppDelegate: NSObject, NSApplicationDelegate {
     weak var store: MacStore? = MacStore.shared
     func applicationDidFinishLaunching(_ notification: Notification) {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--benchmark-speech") {
+            Task { await SpeechBenchmark.run() }
+            return
+        }
+        #endif
         store?.start()
         Task { await store?.runMacSmokeTestIfRequested(); await store?.runSubtitleQualityTestIfRequested(); await store?.renderMacViewsIfRequested() }
     }
