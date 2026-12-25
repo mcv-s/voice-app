@@ -397,7 +397,7 @@ final class UploadQueue: ObservableObject {
 
     func resumeProcessing() {
         suspended = store?.recording == true || store?.busy == true
-        guard !suspended, !paused, queueMutations == 0 else { return }
+        guard !suspended, !paused, store?.recordingAwaitingDecisionID == nil, queueMutations == 0 else { return }
         if let running = task {
             if running.isCancelled {
                 Task { [weak self] in await running.value; self?.resumeProcessing() }

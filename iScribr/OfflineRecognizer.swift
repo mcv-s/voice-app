@@ -123,6 +123,9 @@ actor OfflineRecognizer {
         if neuralSenseVoice != nil, await RuntimeSelection.coreML(.file) == .cpuOnly { neuralSenseVoice = nil }
         if let neuralSenseVoice {
             do {
+                #if os(iOS)
+                PerformanceTrace.shared.encoder(.cpuAndNeuralEngine, fallback: false)
+                #endif
                 let text = try await neuralSenseVoice.decode(samples: samples)
                 try Task.checkCancellation()
                 return text
@@ -130,6 +133,9 @@ actor OfflineRecognizer {
                 try Task.checkCancellation()
                 self.neuralSenseVoice = nil
                 neuralSenseVoiceFailed = true
+                #if os(iOS)
+                PerformanceTrace.shared.route(RuntimeSelection.local(.sherpa, work: .live), fallback: true)
+                #endif
             }
         }
         let recognizer = try load(model)
@@ -315,6 +321,9 @@ final class NativeTransducer {
             encoder = try MLModel(contentsOf: encoderURL, configuration: config)
             units = requested
         }
+        #if os(iOS)
+        PerformanceTrace.shared.encoder(requested, fallback: rejected)
+        #endif
         guard let encoder else { throw CaptionError.message("The speech encoder is unavailable.") }
         return try encoder.prediction(from: input)
     }

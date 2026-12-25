@@ -34,7 +34,7 @@ struct TranscriptionProgressView: View {
     let backgroundStatus: String
     @State private var following = true
     @State private var dragging = false
-    @State private var previousTop: CGFloat?
+    @State private var position = CaptionScrollTracker()
     private let bottomID = "transcription-bottom"
 
     var body: some View {
@@ -80,9 +80,10 @@ struct TranscriptionProgressView: View {
                 .simultaneousGesture(DragGesture().onChanged { _ in dragging = true }.onEnded { _ in dragging = false })
                 .onPreferenceChange(TranscriptionScrollPosition.self) { metrics in
                     guard let top = metrics.top, let bottom = metrics.bottom else { return }
-                    let scrolled = previousTop.map { abs(top - $0) > 1 } ?? false
-                    if dragging || scrolled || !following { following = bottom <= geometry.size.height + 60 }
-                    previousTop = top
+                    if let next = position.following(top: top, bottom: bottom, height: geometry.size.height,
+                                                     dragging: dragging, current: following) {
+                        following = next
+                    }
                 }
                 .onChange(of: preview.revision) { _ in
                     guard preview.id == job.id, following, !dragging else { return }
@@ -92,6 +93,19 @@ struct TranscriptionProgressView: View {
                 }
             }
         }
+    }
+}
+
+/// Store raw offsets outside observable state. Only crossing the follow
+/// threshold should invalidate the list, not every pixel of a drag.
+final class CaptionScrollTracker {
+    private var previous: CGFloat?
+    func following(top: CGFloat, bottom: CGFloat, height: CGFloat, dragging: Bool, current: Bool) -> Bool? {
+        defer { previous = top }
+        let scrolled = previous.map { abs(top - $0) > 1 } ?? false
+        guard dragging || scrolled || !current else { return nil }
+        let next = bottom <= height + 60
+        return next == current ? nil : next
     }
 }
 

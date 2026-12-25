@@ -39,6 +39,22 @@ final class InferenceCalibration {
     private var task: Task<Void, Never>?
     private var generation = UUID()
 
+    private(set) var running = false
+    private var lastInput = -Double.infinity
+    func interacted() {
+        lastInput = ProcessInfo.processInfo.systemUptime
+        if running { cancel() }
+    }
+
+    private init() {
+        #if os(macOS)
+        // This singleton lives for the app's lifetime. Only observe event types.
+        _ = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .scrollWheel, .keyDown, .leftMouseDragged]) { event in
+            MainActor.assumeIsolated { InferenceCalibration.shared.interacted() }
+            return event
+        }
+        #endif
+    }
     func cancel() { task?.cancel() }
 
     func drain() async {
@@ -66,7 +82,13 @@ final class InferenceCalibration {
             defer { if generation == token { task = nil } }
             await previous?.value
             do {
-                try await Task.sleep(for: .seconds(15))
+                // A completed file isn't proof the user is idle. Recheck after
+                // every interaction, and cancel active work on the next input.
+                repeat {
+                    try await Task.sleep(for: .seconds(30))
+                } while ProcessInfo.processInfo.systemUptime - lastInput < 30
+                running = true
+                defer { running = false }
                 let h = await HardwareMonitor.snapshot()
                 guard Self.foreground, !h.constrained, h.active, ModelCatalog.installed(model),
                       await InferenceCoordinator.shared.needsCalibration(model, on: h) else { return }

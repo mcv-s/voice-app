@@ -169,6 +169,10 @@ actor FileTranscriber {
             throw CaptionError.message("Not enough available memory to load this transcription model. Retry after freeing memory.")
         }
         loadedPlan = plan
+        #if os(iOS)
+        if RuntimeSelection.calibration == nil { PerformanceTrace.shared.begin("File", model, plan: plan) }
+        defer { if RuntimeSelection.calibration == nil { PerformanceTrace.shared.finish() } }
+        #endif
         let started = ProcessInfo.processInfo.systemUptime
         defer {
             if WorkloadBudget.constrained || permit.invalid { releaseModel() }
@@ -214,6 +218,9 @@ actor FileTranscriber {
             let saved = try FileCheckpointStore.load(checkpointURL, model: model) ?? resume
             await update(min(0.98, saved.fraction), .resume(saved.cues.map(\.text)))
             loadedPlan = plan.cpuFallback
+            #if os(iOS)
+            PerformanceTrace.shared.route(plan.cpuFallback, fallback: true)
+            #endif
             return try await RuntimeSelection.$plan.withValue(plan.cpuFallback) {
                 try await self.decode(audio, duration: duration, model: model,
                                       progress: FileTranscriptionProgress(saved), writer: writer, update: update)

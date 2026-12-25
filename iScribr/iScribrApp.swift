@@ -18,6 +18,12 @@ struct iScribrApp: App {
                     store.releaseCorrectionResources()
                     Task { await InferenceCoordinator.shared.restrictTemporarily(); await SenseVoiceNeuralCache.shared.evict() }
                 }
+                .onReceive(NotificationCenter.default.publisher(for: UITextView.textDidChangeNotification)) { _ in
+                    InferenceCalibration.shared.interacted()
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UITextField.textDidChangeNotification)) { _ in
+                    InferenceCalibration.shared.interacted()
+                }
                 .onChange(of: scenePhase) { phase in
                     if phase != .active { InferenceCalibration.shared.cancel(); store.flushRecordingProgress(); store.releaseCorrectionResources() }
                     if phase == .active {

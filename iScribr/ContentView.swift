@@ -5,6 +5,7 @@ private enum VoicePage: Hashable { case recording, transcript(UUID), export(UUID
 
 struct ContentView: View {
     @EnvironmentObject private var store: VoiceStore
+    @AppStorage("performanceStrip") private var performanceStrip = false
     @AppStorage("setupComplete") private var setupComplete = false
     @AppStorage("whatsNewCompletedBuild") private var completedRelease = 0
     @State private var undoPrompt = false
@@ -49,6 +50,9 @@ struct ContentView: View {
             if requested { tab = 3; completeSetup(); store.uploads.requestUploads = false }
         }.task { await store.uploads.receiveSharedImports() }.tint(green).background(VoiceTheme.background.ignoresSafeArea())
             .toolbarBackground(VoiceTheme.background, for: .tabBar, .navigationBar)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if performanceStrip { PerformanceMonitorView(compact: true) }
+            }
             .fullScreenCover(isPresented: Binding(get: {
                 !AppLayout.isDesktop && (!setupComplete || showsWhatsNew)
             }, set: { _ in })) {
@@ -401,7 +405,7 @@ private struct LiveCaptionScroll: View {
     @ObservedObject var display: LiveCaptionDisplay
     @State private var following = true
     @GestureState private var dragging = false
-    @State private var previousTop: CGFloat?
+    @State private var position = CaptionScrollTracker()
     @EnvironmentObject private var store: VoiceStore
     @AppStorage("captionSize") private var captionSize = 36.0
     @AppStorage("transcriptFont") private var family = "system"
@@ -440,9 +444,10 @@ private struct LiveCaptionScroll: View {
                 .simultaneousGesture(DragGesture().updating($dragging) { _, reading, _ in reading = true })
                 .onPreferenceChange(TranscriptionScrollPosition.self) { metrics in
                     guard let top = metrics.top, let bottom = metrics.bottom else { return }
-                    let scrolled = previousTop.map { abs(top - $0) > 1 } ?? false
-                    if dragging || scrolled || !following { following = bottom <= viewport.size.height + 60 }
-                    previousTop = top
+                    if let next = position.following(top: top, bottom: bottom, height: viewport.size.height,
+                                                     dragging: dragging, current: following) {
+                        following = next
+                    }
                 }
                 .background(VoiceTheme.surface, in: RoundedRectangle(cornerRadius: 16))
                     .overlay {
@@ -557,7 +562,7 @@ struct TranscriptPage: View {
                             MediaPlayerCard(playback: playback, name: item.title, disabled: store.recording || store.busy)
                         }
                         if store.refiningID == id {
-                            Label("Processing recording…", systemImage: "sparkles").font(.subheadline).foregroundColor(.secondary)
+                            Label(store.refinementStatus, systemImage: "sparkles").font(.subheadline).foregroundColor(.secondary)
                             PercentageBar(value: store.refinementProgress)
                         } else if store.lastProcessedRecordingID == id, !store.refinementStatus.isEmpty {
                             Text(store.refinementStatus).font(.caption).foregroundStyle(.secondary)
@@ -652,6 +657,7 @@ private struct SettingsForm: View {
                 if !AppLayout.isDesktop { NavigationLink { TranscriptionSettingsPage() } label: { Label("Transcription settings", systemImage: "waveform") } }
             }
             Section {
+                NavigationLink { PerformanceMonitorView() } label: { Label("Performance Monitor", systemImage: "gauge.with.dots.needle.50percent") }
                 NavigationLink { AppearancePage() } label: { Label("Appearance", systemImage: "paintbrush") }
                 NavigationLink { BetaPage(notesAI: store.notesAISettings, library: library) } label: { Label("Beta", systemImage: "flask") }
                 NavigationLink { ManageDataPage(library: library) } label: {

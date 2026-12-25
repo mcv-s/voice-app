@@ -174,6 +174,26 @@ enum SpeechBenchmark {
                                     "elapsed": process.systemUptime - start, "equivalent": result.text == shortText, "pass": ok])
                     passed = passed && ok
                 }
+                if model == .nemotron35 {
+                    // The second repetition starts after 11 s of speech and 12 s
+                    // of silence. An off-by-one window or a whole-file pass fails.
+                    let before = TranscriptCue(start: 0, end: 11, text: "Keep before", speaker: 1)
+                    let after = TranscriptCue(start: 46, end: 57, text: "Keep after", speaker: 2)
+                    let damaged = Transcript(text: "Keep before\n…\nKeep after", cues: [
+                        before, TranscriptCue(start: 23, end: 34, text: "…", gapLine: 1), after
+                    ], duration: 115)
+                    let start = process.systemUptime
+                    guard let result = try await GapDecoder.recover(damaged, at: root.appendingPathComponent("clip-5.wav"),
+                                                                    using: model, progress: { _ in }),
+                          result.cues.count == 3 else { throw CocoaError(.fileReadCorruptFile) }
+                    let gap = result.cues[1]
+                    let error = wordError(gap.text, repeats: 1)
+                    let ok = result.cues[0] == before && result.cues[2] == after && gap.start == 23 && gap.end == 34 &&
+                        gap.gapLine == nil && error < 0.35 && result.text == "Keep before\n" + gap.text + "\nKeep after"
+                    records.append(["model": String(id), "trial": "saved_gap_recovery", "elapsed": process.systemUptime - start,
+                                    "word_error_rate": error, "pass": ok])
+                    passed = passed && ok
+                }
             }
         } catch {
             print("Speech benchmark failed", error)

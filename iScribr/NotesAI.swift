@@ -34,15 +34,20 @@ actor NotesAI {
             throw CaptionError.message("Not enough available memory for local notes. The transcript is preserved.")
         }
         let options = InferencePolicy.candidates(.llama, work: .notes, on: hardware, mode: RuntimeSelection.mode)
+        PerformanceTrace.shared.begin("Notes", model)
+        defer { PerformanceTrace.shared.finish() }
+        var retried = false
         for plan in options {
             try Task.checkCancellation()
             if plan.useGPU && (permit.invalid || !VoiceNotesSupportsGPU()) { continue }
             do {
+                PerformanceTrace.shared.route(plan, fallback: retried)
                 return try RuntimeSelection.$permit.withValue(plan.useGPU ? permit : nil) {
                     try run(text: text, model: model, plan: plan)
                 }
             } catch is RetryOnCPU where plan.useGPU {
                 try Task.checkCancellation()
+                retried = true
                 // Retry on CPU after the GPU context has been released.
             }
         }

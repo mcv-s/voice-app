@@ -32,6 +32,7 @@ struct NonTextKeyboardGuard: UIViewRepresentable {
         }
         @objc private func observeTap() {}
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            InferenceCalibration.shared.interacted()
             var view = touch.view
             while let current = view {
                 if isTextEntry(current) { return false }

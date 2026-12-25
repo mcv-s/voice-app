@@ -104,7 +104,9 @@ actor RecordingCheckpoint {
         if blocks.contains(where: { $0.firstPass != nil }) {
             snapshot.originalText = blocks.map { $0.firstPass ?? $0.text }.joined(separator: "\n")
         }
+        var line = 0
         snapshot.cues = blocks.flatMap { block -> [TranscriptCue] in
+            defer { line += 1 + block.text.utf8.lazy.filter { $0 == 10 }.count }
             if let aligned = block.aligned, aligned.allSatisfy({ $0.end <= elapsed }) {
                 return aligned.map { cue in
                     var tagged = cue
@@ -113,7 +115,8 @@ actor RecordingCheckpoint {
                 }
             }
             return [TranscriptCue(start: block.start, end: max(block.start, min(block.end, elapsed)),
-                                  text: block.text, speaker: block.speaker)]
+                                  text: block.text, speaker: block.speaker,
+                                  gapLine: block.id.hasPrefix("catchup-") ? line : nil)]
         }
         return snapshot
     }

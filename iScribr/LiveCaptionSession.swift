@@ -17,6 +17,9 @@ actor LiveCaptionSession {
     private var recent = [(start: Int, samples: [Float])]()
     private var candidates = [LiveCaptionBlock]()
     private var correctionFailed = false
+    private var gate = CorrectionGate()
+    private var health = CaptureHealth()
+    private let observe: @Sendable (CaptureHealth) -> Void
 
     private let id: UUID
     private let audio: AudioCapture
@@ -41,7 +44,9 @@ actor LiveCaptionSession {
 
     init(id: UUID, audio: AudioCapture, recorder: RefinementAudio, engine: CaptionEngine,
          writer: RecordingCheckpoint, sentenceCase: Bool,
-         secondPass: SecondPass? = nil, canRefine: @escaping @Sendable () -> Bool = { true }) {
+         secondPass: SecondPass? = nil, canRefine: @escaping @Sendable () -> Bool = { true },
+         observe: @escaping @Sendable (CaptureHealth) -> Void = { _ in }) {
+        self.observe = observe
         self.secondPass = secondPass
         self.canRefine = canRefine
         self.id = id
@@ -62,6 +67,16 @@ actor LiveCaptionSession {
         correction?.cancel()
         candidates.removeAll()
         recent.removeAll()
+    }
+
+    // The actor can service this while the primary recognizer is still busy.
+    func checkPressure() {
+        guard !stopping, secondPass != nil, !correctionFailed,
+              audio.backlog >= LiveBuffer.rate / 2 || WorkloadBudget.constrained else { return }
+        gate.update(backlog: audio.backlog, interrupted: true, constrained: false)
+        discardPendingCorrections()
+        health.suspended = true
+        observe(health)
     }
 
     func run() async throws {
@@ -91,24 +106,33 @@ actor LiveCaptionSession {
 
     private func consume(_ slice: LiveAudioSlice) async throws {
         if secondPass != nil && !stopping && !correctionFailed {
-            if slice.skippedFrames > 0 || slice.restartStream { discardPendingCorrections() }
-            recent.append((slice.startFrame, slice.samples))
+            let gap = slice.skippedFrames > 0 || slice.restartStream
+            gate.update(backlog: audio.backlog, interrupted: gap, constrained: WorkloadBudget.constrained)
+            if gate.suspended { discardPendingCorrections() }
+            else { recent.append((slice.startFrame, slice.samples)) }
+            health.suspended = gate.suspended
             // Keep only recent slices. Never wait for secondary inference.
-            if recent.count > 420 || slice.startFrame - recent[0].start > 18 * 16000 {
+            if let oldest = recent.first, slice.startFrame - oldest.start > 18 * 16000 {
                 recent.removeAll { $0.start < slice.startFrame - 16 * 16000 }
             }
         }
         if slice.skippedFrames > 0 || slice.restartStream {
             apply(try await engine.skip(to: Double(slice.startFrame) / 16000))
         }
-        apply(try await engine.accept(slice.samples))
+        let started = ProcessInfo.processInfo.systemUptime
+        let result = try await engine.accept(slice.samples)
+        health.record(frames: slice.samples.count, seconds: ProcessInfo.processInfo.systemUptime - started,
+                      skipped: slice.skippedFrames, restart: slice.restartStream, backlog: audio.backlog)
+        checkPressure()
+        apply(result)
+        observe(health)
         if !ready { ready = true; publish() }
     }
 
     private func apply(_ result: CaptionResult) {
         guard !result.lines.isEmpty else { return }
         let change = timeline.update(result.lines, sentenceCase: sentenceCase)
-        if secondPass != nil && !stopping && !correctionFailed {
+        if secondPass != nil && !stopping && !correctionFailed && !gate.suspended {
             for line in result.lines where line.complete && !line.id.hasPrefix("catchup-") {
                 guard let block = timeline.block(line.id), block.firstPass == nil,
                       block.end - block.start >= 0.35, block.end - block.start <= 15,
@@ -133,7 +157,7 @@ actor LiveCaptionSession {
 
     private func refineNext() {
         guard let secondPass, correction == nil, !stopping, !closed, !correctionFailed,
-              !WorkloadBudget.constrained, canRefine() else { return }
+              !gate.suspended, !WorkloadBudget.constrained, canRefine() else { return }
         while !candidates.isEmpty {
             let block = candidates.removeFirst()
             guard block.start.isFinite, block.start >= 0, block.end < 1e10,
@@ -167,7 +191,7 @@ actor LiveCaptionSession {
             correctionFailed = true
             issue = "Live refinement stopped. The first captions and audio are still being recorded."
             publish()
-        } else if canRefine(), timeline.refine(block, with: result) {
+        } else if !gate.suspended, !WorkloadBudget.constrained, canRefine(), timeline.refine(block, with: result) {
             scrollVersion &+= 1
             flush()
             publish()

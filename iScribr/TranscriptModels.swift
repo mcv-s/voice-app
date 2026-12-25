@@ -14,10 +14,16 @@ struct Transcript: Identifiable, Codable, Equatable, Sendable {
     var duration: TimeInterval
     var title: String {
         if let generatedTitle, !generatedTitle.isEmpty { return generatedTitle }
-        let words = text.split(whereSeparator: { $0.isWhitespace }).drop(while: { token in
-            !token.contains(where: { $0.isLetter || $0.isNumber })
-        })
-        return words.isEmpty ? "Audio recording" : words.prefix(7).joined(separator: " ")
+        // A library row only needs the first seven words, even for a long meeting.
+        var words = [Substring]()
+        var rest = text[...]
+        while words.count < 7, let start = rest.firstIndex(where: { !$0.isWhitespace }) {
+            let end = rest[start...].firstIndex(where: { $0.isWhitespace }) ?? rest.endIndex
+            let token = rest[start..<end]
+            rest = rest[end...]
+            if !words.isEmpty || token.contains(where: { $0.isLetter || $0.isNumber }) { words.append(token) }
+        }
+        return words.isEmpty ? "Audio recording" : words.joined(separator: " ")
     }
 }
 
@@ -38,6 +44,7 @@ struct TranscriptCue: Codable, Sendable, Equatable {
     var text: String
     var speaker: Int? = nil
     var words: [TranscriptWord]? = nil
+    var gapLine: Int? = nil
     var validatingWordTiming: TranscriptCue {
         guard let words else { return self }
         let spoken = words.map(\.text).joined(separator: " ").split(whereSeparator: \.isWhitespace).joined(separator: " ")

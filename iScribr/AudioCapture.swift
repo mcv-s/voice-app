@@ -23,11 +23,12 @@ final class AudioCapture: @unchecked Sendable {
     private let lock = NSLock()
     private var samples: [Float] = []
     private var readOffset = 0
-    private var maxBufferedFrames = 32_000
+    var backlog: Int { lock.withLock { samples.count - readOffset } }
     private var heldPeak: Float = 0
     private var receivedBuffers = 0
     private var convertedFrames = 0
     private var inputName = "Microphone"
+    private(set) var diagnosticInput = "Microphone"
     private var captureError: String?
     private var tapped = false
     private var firstBufferedFrame = 0
@@ -37,22 +38,20 @@ final class AudioCapture: @unchecked Sendable {
     private var profile: ListeningProfile = .original
     private var leveler = SpeechLeveler()
     private let processing = NSLock()
-    private var chunkFrames = 1600
+    private let chunkFrames = LiveBuffer.slice
     private var restartRequested = false
     #if DEBUG
     private var fixtureTask: Task<Void, Never>?
     #endif
     private var audioSink: (@Sendable ([Float]) -> Bool)?
 
-    private func reset(bufferedCaptions: Bool) {
+    private func reset() {
         lock.lock(); defer { lock.unlock() }
-        maxBufferedFrames = 16_000 * (bufferedCaptions ? (WorkloadBudget.constrained ? 6 : 12) : 2)
-        chunkFrames = bufferedCaptions || WorkloadBudget.constrained ? 1600 : 800
         leveler = SpeechLeveler()
         samples = []; readOffset = 0; firstBufferedFrame = 0; lastReadFrame = 0; heldPeak = 0; receivedBuffers = 0; convertedFrames = 0; captureError = nil
     }
 
-    func start(bufferedCaptions: Bool = false, audioSink: (@Sendable ([Float]) -> Bool)? = nil) throws {
+    func start(audioSink: (@Sendable ([Float]) -> Bool)? = nil) throws {
         lock.withLock { self.audioSink = audioSink }
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--microphone-fixture") {
@@ -64,7 +63,7 @@ final class AudioCapture: @unchecked Sendable {
             let values = Array(UnsafeBufferPointer(start: data.floatChannelData![0], count: Int(data.frameLength)))
             let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)!
             let (target, converter) = try Self.makeConverter(format)
-            reset(bufferedCaptions: bufferedCaptions); inputName = "Test audio fixture"
+            reset(); inputName = "Test audio fixture"
             fixtureTask = Task.detached { [weak self] in
                 var offset = 0
                 while !Task.isCancelled {
@@ -83,11 +82,11 @@ final class AudioCapture: @unchecked Sendable {
         #endif
         let session = AVAudioSession.sharedInstance()
         let mode = lock.withLock { profile }
-        try startMicrophone(session, requested: mode, bufferedCaptions: bufferedCaptions, fallback: false)
+        try startMicrophone(session, requested: mode, fallback: false)
     }
 
     private func startMicrophone(_ session: AVAudioSession, requested mode: ListeningProfile,
-                                 bufferedCaptions: Bool, fallback: Bool) throws {
+                                 fallback: Bool) throws {
         var engine = AVAudioEngine()
         var applied: ListeningProfile = fallback ? .automatic : mode
         let priorInput = session.currentRoute.inputs.first
@@ -159,13 +158,14 @@ final class AudioCapture: @unchecked Sendable {
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
         let (target, converter) = try Self.makeConverter(format)
-        reset(bufferedCaptions: bufferedCaptions)
+        reset()
         lock.lock()
         profile = applied
+        diagnosticInput = [route?.portType == .builtInMic ? "Built-in" : "External", applied.title, description].joined(separator: " · ")
         inputName = [route?.portName, selected?.dataSourceName, description, applied == mode ? nil : "Automatic fallback"]
             .compactMap { $0 }.joined(separator: " · ")
         lock.unlock()
-        input.installTap(onBus: 0, bufferSize: chunkFrames == 800 ? 1024 : 2048, format: format) { [weak self] buffer, _ in
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
             self?.consume(buffer, target: target, converter: converter)
         }
         tapped = true
@@ -179,7 +179,7 @@ final class AudioCapture: @unchecked Sendable {
             tapped = false
             self.engine = nil
             try? session.setActive(false)
-            try startMicrophone(session, requested: mode, bufferedCaptions: bufferedCaptions, fallback: true)
+            try startMicrophone(session, requested: mode, fallback: true)
         }
     }
 
@@ -240,8 +240,8 @@ final class AudioCapture: @unchecked Sendable {
         convertedFrames += values.count
         samples.append(contentsOf: values)
         let unread = samples.count - readOffset
-        if unread > maxBufferedFrames {
-            let discard = unread - maxBufferedFrames / 2
+        let discard = LiveBuffer.discard(unread)
+        if discard > 0 {
             readOffset += discard; firstBufferedFrame += discard
         }
         compactSamples()
@@ -346,9 +346,9 @@ extension AudioCapture {
         capture.audioSink = { recorder.enqueue($0) }
         let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)!
         let (target, converter) = try makeConverter(format)
-        // Simulate a decoder doing no work for twelve seconds. Disk capture
-        // must retain the whole recording while live input retains the latest.
-        for block in 0..<120 {
+        // A 12-second stall is lossless. An overrun drops live frames only.
+        for block in 0..<140 {
+            if block == 120 && capture.backlog != LiveBuffer.capacity { return false }
             let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1600)!
             buffer.frameLength = 1600
             for i in 0..<1600 { buffer.floatChannelData![0][i] = 0.1 * sin(Float(block * 1600 + i) * 0.1) }
@@ -358,7 +358,7 @@ extension AudioCapture {
         guard let url = await recorder.close() else { return false }
         defer { try? FileManager.default.removeItem(at: url) }
         let saved = try AVAudioFile(forReading: url)
-        return saved.length == 192000 && slice != nil && slice!.startFrame >= 160000 && slice!.skippedFrames > 0 && slice!.samples.count == 1600
+        return saved.length == 224000 && slice != nil && slice!.startFrame >= 96000 && slice!.skippedFrames > 0 && slice!.samples.count == 1600
     }
 }
 #endif

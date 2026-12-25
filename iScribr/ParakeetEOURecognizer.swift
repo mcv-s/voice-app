@@ -53,6 +53,9 @@ actor ParakeetEOURecognizer {
             encoder = try MLModel(contentsOf: encoderURL, configuration: config)
             encoderUnits = .cpuOnly
         }
+        #if os(iOS)
+        PerformanceTrace.shared.encoder(config.computeUnits, fallback: rejectedAcceleration)
+        #endif
     }
 
     private func predict(_ inputs: MLFeatureProvider) throws -> MLFeatureProvider {

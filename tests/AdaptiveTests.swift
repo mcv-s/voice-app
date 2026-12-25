@@ -16,6 +16,7 @@ struct LiveAudioSlice: Sendable {
 }
 struct CaptionResult: Sendable { let lines: [RecognitionLine] }
 final class AudioCapture: @unchecked Sendable {
+    var backlog: Int { 0 }
     private var next = 0
     private let phrase: Bool
     init(phrase: Bool = false) { self.phrase = phrase }
@@ -222,6 +223,28 @@ struct AdaptiveTests {
         precondition(files.allSatisfy { !$0.hasSuffix(".pending") })
         print("PASS archive invalidation, deletion while saving, failed final rename and checkpoint retention")
 
+        precondition(Transcript(text: "…  … one two three\nfour five six seven eight", duration: 1).title == "one two three four five six seven")
+        precondition(Transcript(text: "…   ", duration: 1).title == "Audio recording")
+        precondition(LiveBuffer.slice == 1600 && LiveBuffer.capacity == 192000)
+        precondition(LiveBuffer.discard(192000) == 0 && LiveBuffer.discard(193600) == 97600)
+        var gate = CorrectionGate()
+        gate.update(backlog: 8000, interrupted: false, constrained: false)
+        for _ in 0..<9 { gate.update(backlog: 0, interrupted: false, constrained: false) }
+        precondition(gate.suspended)
+        gate.update(backlog: 4000, interrupted: false, constrained: false)
+        gate.update(backlog: 0, interrupted: false, constrained: false)
+        precondition(gate.suspended)
+        for _ in 0..<9 { gate.update(backlog: 1600, interrupted: false, constrained: false) }
+        precondition(!gate.suspended)
+        gate.update(backlog: 0, interrupted: true, constrained: false)
+        precondition(gate.suspended)
+        var health = CaptureHealth()
+        for i in 0..<10 {
+            health.record(frames: 1600, seconds: 0.05, skipped: i == 0 ? 3200 : 0, restart: i == 0, backlog: i * 100)
+        }
+        precondition(health.peak == 900 && health.skipped == 3200 && health.restarts == 1 && abs(health.throughput! - 2) < 0.001)
+        print("PASS 12-second live buffer, 100 ms cadence, secondary suspension, stable resume and health counters")
+
         let writer = RecordingCheckpoint(directory: dir)
         let recording = Transcript(text: "", unfinished: true, duration: 0)
         let path = RecordingCheckpoint.metadata(in: dir, id: recording.id)
@@ -245,6 +268,27 @@ struct AdaptiveTests {
         let restoredLive = try RecordingCheckpoint.recover(livePath)
         precondition(issue == nil && finished.text == restoredLive.text && restoredLive.duration == 8)
         print("PASS stalled live display, capture drain, skipped frames, last saved audio position")
+
+        let interrupted = Transcript(text: "", duration: 6)
+        let interruptedBlocks = [
+            LiveCaptionBlock(id: "a", text: "First\nsentence", start: 0, end: 1, complete: true, speaker: 1),
+            LiveCaptionBlock(id: "catchup-1", text: "…", start: 1, end: 3, complete: true),
+            LiveCaptionBlock(id: "b", text: "…", start: 3, end: 4, complete: true),
+            LiveCaptionBlock(id: "catchup-2", text: "…", start: 4, end: 5, complete: true),
+            LiveCaptionBlock(id: "c", text: "Last", start: 5, end: 6, complete: true, speaker: 2)
+        ]
+        let withGaps = try await writer.save(interrupted, blocks: interruptedBlocks, elapsed: 6)
+        let stored = try RecordingCheckpoint.recover(RecordingCheckpoint.metadata(in: dir, id: interrupted.id))
+        precondition(stored == withGaps && stored.cues?[1].gapLine == 2)
+        let repaired = GapRepair.apply(to: stored, replacements: [1: "Recovered\nwords", 2: "wrong", 3: " ... "])!
+        precondition(repaired.text == "First\nsentence\nRecovered words\n…\n…\nLast")
+        precondition(repaired.cues[0] == stored.cues?[0] && repaired.cues[4] == stored.cues?[4])
+        precondition(repaired.cues[1] == TranscriptCue(start: 1, end: 3, text: "Recovered words"))
+        precondition(repaired.cues[3].gapLine != nil && stored.text.contains("…"))
+        var edited = stored
+        edited.text = edited.text.replacingOccurrences(of: "…", with: "user edit")
+        precondition(GapRepair.apply(to: edited, replacements: [1: "stale"]) == nil)
+        print("PASS durable gap identity, multiline text, untouched speaker timing, partial recovery and edit protection")
 
         if !WorkloadBudget.constrained {
             let take = Transcript(text: "", unfinished: true, duration: 0)

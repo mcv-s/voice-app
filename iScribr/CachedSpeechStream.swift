@@ -52,12 +52,16 @@ actor CachedSpeechStream {
         let url = root.appendingPathComponent("encoder_v2.mlmodelc")
         encoderURL = url
         config.computeUnits = await RuntimeSelection.coreML(streaming ? .live : .file)
+        let requested = config.computeUnits
         do { encoder = try MLModel(contentsOf: url, configuration: config) }
         catch where config.computeUnits != .cpuOnly && RuntimeSelection.calibration == nil {
             config.computeUnits = .cpuOnly
             encoder = try MLModel(contentsOf: url, configuration: config)
         }
         units = config.computeUnits
+        #if os(iOS)
+        PerformanceTrace.shared.encoder(config.computeUnits, fallback: requested != config.computeUnits)
+        #endif
     }
 
     func reset() {
@@ -92,6 +96,9 @@ actor CachedSpeechStream {
         config.computeUnits = .cpuOnly
         encoder = try MLModel(contentsOf: encoderURL, configuration: config)
         units = .cpuOnly
+        #if os(iOS)
+        PerformanceTrace.shared.encoder(.cpuOnly, fallback: true)
+        #endif
     }
 
     private func step(_ audio: [Float]) throws {
