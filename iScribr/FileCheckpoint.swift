@@ -456,8 +456,39 @@ enum SpeechActivity {
         let quiet: Float = 0.00001
         guard let first = samples.firstIndex(where: { abs($0) > quiet }),
               let last = samples.lastIndex(where: { abs($0) > quiet }) else { return 0..<0 }
-        let lower = first >= 16000 ? first - padding : 0
-        let upper = samples.count - last >= 16000 ? last + padding + 1 : samples.count
-        return lower..<upper
+        var lower = first >= 16000 ? first - padding : 0
+        var upper = samples.count - last >= 16000 ? last + padding + 1 : samples.count
+        // Keep short gaps and uncertain quiet material. Only trim sustained,
+        // very quiet broadband hiss whose 20 ms energy stays nearly constant.
+        // Stop at any tonal, transient or speech-like frame, even a faint one.
+        func noiseLength(from start: Int, step: Int) -> Int {
+            var i = start, reference: Float = 0, accepted = 0
+            while i >= lower && i + 320 <= upper {
+                var energy: Float = 0, crossings = 0
+                var previous = samples[i]
+                for j in i..<(i + 320) {
+                    let sample = samples[j]
+                    if abs(sample) > 0.003 { return accepted }
+                    if sample.sign != previous.sign { crossings += 1 }
+                    energy += sample * sample
+                    previous = sample
+                }
+                guard crossings > 115, energy < 0.00032, energy > 0 else { break }
+                if accepted == 0 { reference = energy }
+                guard energy > reference * 0.70, energy < reference * 1.40 else { break }
+                accepted += 320
+                i += step
+            }
+            return accepted
+        }
+        if upper - lower >= 2 * 16000 {
+            let leading = noiseLength(from: lower, step: 320)
+            if leading == upper - lower { return 0..<0 }
+            let trailing = noiseLength(from: upper - 320, step: -320)
+            if leading + trailing > upper - lower { return lower..<upper }
+            if leading >= 32000 { lower += leading - 8000 }
+            if trailing >= 32000 { upper -= trailing - 8000 }
+        }
+        return lower..<max(lower, upper)
     }
 }

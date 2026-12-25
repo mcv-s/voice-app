@@ -80,6 +80,7 @@ final class IndexedArchive<Row: LibraryRow> {
         }
         // Bound temporary payloads to one row even for a very large queue.
         let decoder = JSONDecoder()
+        decoder.userInfo[CodingUserInfoKey(rawValue: "iscribr.library.timing")!] = true
         return try layout.map { group in
             try group.map { id in
                 let row = try decoder.decode(Row.self, from: db.payload(id))
@@ -99,6 +100,7 @@ final class IndexedArchive<Row: LibraryRow> {
         guard !groups.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
         var plan = Plan()
         let encoder = JSONEncoder()
+        encoder.userInfo[CodingUserInfoKey(rawValue: "iscribr.library.timing")!] = true
         for group in groups {
             plan.layout.append(group.map(\.id))
             for row in group {

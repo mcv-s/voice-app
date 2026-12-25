@@ -69,6 +69,32 @@ enum SpeechBenchmark {
                     let ok = error < 0.35 && !finalized.isEmpty
                     records.append(["model": String(id), "trial": "stream", "first_text": firstPartial ?? -1, "elapsed": process.systemUptime - started, "word_error_rate": error, "pass": ok])
                     passed = passed && ok
+                    if streaming && ModelCatalog.installed(.graniteTurbo) {
+                        // Keep the live model resident while checking the actual corrected phrase windows.
+                        var timeline = CaptionTimeline()
+                        _ = timeline.update(finalized, sentenceCase: false)
+                        let correction = ProgressiveRecognizer(model: .graniteTurbo)
+                        var attempted = 0
+                        let begin = process.systemUptime
+                        for block in timeline.blocks where block.complete && block.end - block.start >= 0.35 {
+                            let a = Int64((block.start * 16000).rounded())
+                            let b = Int64((block.end * 16000).rounded())
+                            guard a >= 0, b <= file.length, b > a else { throw CocoaError(.fileReadCorruptFile) }
+                            file.framePosition = a
+                            let pcm = try FileTranscriber.read(file, into: buffer, count: b - a)
+                            let cues = try await correction.decode(pcm, block: block)
+                            if cues.contains(where: { !$0.text.isEmpty }) { attempted += 1 }
+                            _ = timeline.refine(block, with: cues)
+                        }
+                        let wer = wordError(timeline.text, repeats: 1)
+                        let accepted = timeline.blocks.filter { $0.firstPass != nil }.count
+                        let good = attempted > 0 && wer < 0.35
+                        records.append(["model": String(id), "trial": "granite_second_pass", "phrases": attempted,
+                                        "changed": accepted, "elapsed": process.systemUptime - begin,
+                                        "word_error_rate": wer, "pass": good])
+                        passed = passed && good
+                        await correction.release()
+                    }
                     await engine.cancel()
                 }
                 let worker = FileTranscriber(reusesModels: true)
@@ -124,7 +150,7 @@ enum SpeechBenchmark {
                 await worker.releaseModel()
                 let plans = await InferenceCoordinator.shared.options(model, on: hardware)
                 let forceFailure = model == .whisperTiny && plans.first?.useGPU == true
-                if model.usesCoreMLTransducer || forceFailure {
+                if model.usesCoreMLTransducer || model.spec?.family == "cachedRNNT" || forceFailure {
                     let route = forceFailure ? "metal_failure_retry" : "cpu_only"
                     let source = root.appendingPathComponent("clip-1.wav")
                     let checkpoint = root.appendingPathComponent("\(id)-fallback.checkpoint")

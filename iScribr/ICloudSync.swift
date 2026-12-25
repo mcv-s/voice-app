@@ -94,7 +94,7 @@ final class ICloudSync: ObservableObject {
             for (items, removed) in [(recordings, false), (deleted, true)] {
                 for item in items {
                     guard !isRecordingCleared(item.id) else { continue }
-                    if let old = entries[item.id], try CloudRecording.payload(old.transcript, deleted: old.deleted) == CloudRecording.payload(item, deleted: removed) { continue }
+                    if let old = entries[item.id], old.deleted == removed, old.transcript == item { continue }
                     entries[item.id] = CloudRecording(transcript: item, deleted: removed, modified: Date(), revision: UUID())
                     changed = true
                 }

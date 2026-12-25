@@ -187,7 +187,7 @@ actor InferenceCoordinator {
         let receipt = model.isLinked ? model.rawValue : (model.spec?.receipt ?? model.rawValue)
         let identity = [build, p.operatingSystemVersionString, String(p.processorCount),
                         String(p.physicalMemory), String(h.desktop), String(h.metal), String(h.neural), String(RuntimeSelection.coreMLProvider),
-                        RuntimeSelection.runtime(for: model).rawValue, "file-v2", receipt].joined(separator: "|")
+                        RuntimeSelection.runtime(for: model).rawValue, "file-v3", receipt].joined(separator: "|")
         return prefix(model) + Data(SHA256.hash(data: Data(identity.utf8))).base64EncodedString()
     }
 
@@ -213,6 +213,13 @@ actor InferenceCoordinator {
         return plans[0]
     }
 
+    func prefersSerial(_ model: CaptionModel, on h: ResourceSnapshot, duration: Double) -> Bool {
+        guard RuntimeSelection.calibration == nil else { return false }
+        if h.constrained || !h.active || RuntimeSelection.mode == .legacy { return true }
+        let plan = select(model, on: h, duration: duration)
+        return profiles?[key(model, h)]?.prefersSerial(plan) ?? false
+    }
+
     func observe(_ model: CaptionModel, plan: ExecutionPlan, hardware: ResourceSnapshot, elapsed: Double, audio: Double) {
         guard RuntimeSelection.mode == .automatic, audio >= 60, hardware.active, !hardware.constrained else { return }
         let id = key(model, hardware)
@@ -233,7 +240,7 @@ actor InferenceCoordinator {
         let id = key(model, h)
         _ = select(model, on: h)
         guard !recovery.snapshot(h, at: ProcessInfo.processInfo.systemUptime).constrained else { return false }
-        return profiles?[id] == nil && !rejected.contains(id) && options(model, on: h).count > 1
+        return profiles?[id] == nil && !rejected.contains(id)
     }
 
     func reject(_ model: CaptionModel, on h: ResourceSnapshot) {

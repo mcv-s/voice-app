@@ -62,6 +62,7 @@ final class UploadCloudSync {
     private var entries: [UUID: CloudUploadRevision] = [:]
     private let indexWriter = ArchiveCommit()
     private var encoding: [UUID: UUID] = [:]
+    private var indexed: [UUID: (revision: UUID, deleted: Bool, snapshot: UploadJob)] = [:]
     private var timer: Timer?
     private var task: Task<Void, Never>?
     private var pending = false
@@ -128,10 +129,16 @@ final class UploadCloudSync {
                     let previous = entries[item.id]
                     guard previous?.cleared != true else { continue }
                     if !removed, let previous, previous.payload == nil, !restoring.contains(item.id) { continue }
-                    let data = try prepared ?? encoder.encode(item.cloudSnapshot)
+                    let snapshot = item.cloudSnapshot
+                    if let previous, let last = indexed[item.id], last.revision == previous.revision,
+                       last.deleted == removed, last.snapshot == snapshot { continue }
+                    let data = try prepared ?? encoder.encode(snapshot)
                     let payload = removed ? nil : data
                     let trashPayload = removed ? data : nil
-                    if let previous, previous.payload == payload, previous.trashPayload == trashPayload { continue }
+                    if let previous, previous.payload == payload, previous.trashPayload == trashPayload {
+                        indexed[item.id] = (previous.revision, removed, snapshot)
+                        continue
+                    }
                     // Explicit undo sees a tombstone locally. An offline edit to a
                     // live job still loses to a deletion it hasn't observed.
                     let restored = previous?.payload == nil ? previous?.modified : previous?.restoredDeletion
@@ -139,6 +146,7 @@ final class UploadCloudSync {
                     entries[item.id] = CloudUploadRevision(id: item.id, file: item.file, payload: payload,
                                                           modified: modified, revision: UUID(), restoredDeletion: restored,
                                                           trashPayload: trashPayload)
+                    if let entry = entries[item.id] { indexed[item.id] = (entry.revision, removed, snapshot) }
                     changed = true
                 }
             }
@@ -163,6 +171,7 @@ final class UploadCloudSync {
         let previous = entries
         for job in uploads {
             encoding[job.id] = nil
+            indexed[job.id] = nil
             let modified = max(Date(), (entries[job.id]?.modified ?? .distantPast).addingTimeInterval(0.001))
             entries[job.id] = CloudUploadRevision(id: job.id, file: job.file, payload: nil, modified: modified,
                                                  revision: UUID(), restoredDeletion: nil, cleared: true)
@@ -179,6 +188,7 @@ final class UploadCloudSync {
         pending = false
         await task?.value
         entries.removeAll()
+        indexed.removeAll()
     }
 
     func resumeAfterReset() {
@@ -230,7 +240,10 @@ final class UploadCloudSync {
                         merged.append(entry)
                     }
                     if !merged.isEmpty, self.restore?(jobs, trashed, removed, cleared) == true {
-                        for entry in merged { self.entries[entry.id] = entry }
+                        for entry in merged {
+                            self.indexed[entry.id] = nil
+                            self.entries[entry.id] = entry
+                        }
                         try self.save()
                     }
                 } catch { self.onError?("Couldn’t sync uploads with iCloud: " + error.localizedDescription) }

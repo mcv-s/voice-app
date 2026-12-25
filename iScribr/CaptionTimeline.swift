@@ -7,10 +7,30 @@ struct LiveCaptionBlock: Identifiable, Equatable, Sendable, Codable {
     var end: Double
     var complete: Bool
     var speaker: Int? = nil
+    var firstPass: String? = nil
+    var aligned: [TranscriptCue]? = nil
+}
+
+/// Frames share finished pages with the display. A partial word update copies
+/// the page index and at most 64 rows, even when the UI retains an old frame.
+struct CaptionPages: RandomAccessCollection, Sendable {
+    private var pages: [[LiveCaptionBlock]] = []
+    private static let width = 64
+    var startIndex: Int { 0 }
+    private(set) var endIndex = 0
+    subscript(index: Int) -> LiveCaptionBlock {
+        get { pages[index / Self.width][index % Self.width] }
+        set { pages[index / Self.width][index % Self.width] = newValue }
+    }
+    mutating func append(_ block: LiveCaptionBlock) {
+        if endIndex % Self.width == 0 { pages.append([]) }
+        pages[endIndex / Self.width].append(block)
+        endIndex += 1
+    }
 }
 
 struct CaptionTimeline {
-    private(set) var blocks: [LiveCaptionBlock] = []
+    private(set) var blocks = CaptionPages()
     private var dirty = Set<Int>()
     private var unformatted: [String: String] = [:]
     mutating func takeChanges() -> [Int: LiveCaptionBlock] {
@@ -22,6 +42,25 @@ struct CaptionTimeline {
     }
     private var indices: [String: Int] = [:]
     var text: String { blocks.map(\.text).joined(separator: "\n") }
+    func block(_ id: String) -> LiveCaptionBlock? { indices[id].map { blocks[$0] } }
+
+    /// A secondary result can change only the exact final line it was given.
+    /// A late speaker attribution stays authoritative.
+    mutating func refine(_ original: LiveCaptionBlock, with cues: [TranscriptCue]) -> Bool {
+        guard let i = indices[original.id], original.complete, blocks[i].complete,
+              blocks[i].text == original.text, blocks[i].firstPass == nil,
+              blocks[i].start == original.start, blocks[i].end == original.end,
+              cues.allSatisfy({ $0.start >= original.start && $0.end <= original.end + 0.001 && $0.start < $0.end }) else { return false }
+        let text = cues.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        let aligned = !cues.isEmpty && cues.allSatisfy { $0.words?.isEmpty == false }
+        guard !text.isEmpty, text != original.text || aligned,
+              text.count * 2 >= original.text.count, text.count <= max(24, original.text.count * 2) else { return false }
+        blocks[i].firstPass = original.text
+        blocks[i].text = text
+        if aligned { blocks[i].aligned = cues }
+        dirty.insert(i)
+        return true
+    }
     mutating func update(_ lines: [RecognitionLine], sentenceCase: Bool) -> (visible: Bool, text: Bool) {
         var visibleChanged = false
         var textChanged = false

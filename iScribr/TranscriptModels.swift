@@ -8,7 +8,7 @@ struct Transcript: Identifiable, Codable, Equatable, Sendable {
     var originalText: String?
     var generatedTitle: String?
     var summary: String?
-    var cues: [TranscriptCue]?
+    @StoredTiming var cues: [TranscriptCue]? = nil
     var unfinished: Bool?
     var deletedAt: Date?
     var duration: TimeInterval
@@ -127,5 +127,127 @@ extension TranscriptExports {
     private static func srtTimestamp(_ seconds: Double) -> String {
         let ms = Int((max(0, seconds) * 1000).rounded())
         return String(format: "%02d:%02d:%02d,%03d", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)
+    }
+}
+
+#if canImport(Compression) && canImport(CryptoKit)
+import Compression
+import CryptoKit
+#endif
+
+/// Only the private library encoder opts in. Shares, exports, cloud revisions,
+/// recovery checkpoints and older JSON continue using ordinary cue arrays.
+@propertyWrapper
+struct StoredTiming: Codable, Sendable, Equatable {
+    private var direct: [TranscriptCue]?
+    private var lazyValue: TimingPayload?
+    var wrappedValue: [TranscriptCue]? {
+        get { direct ?? lazyValue?.read() }
+        set { lazyValue = nil; direct = newValue }
+    }
+
+    init(wrappedValue: [TranscriptCue]?) { direct = wrappedValue }
+    init(from decoder: Decoder) throws {
+        let value = try decoder.singleValueContainer()
+        if decoder.userInfo[Self.local] as? Bool == true,
+           let packed = try? value.decode(TimingPayload.Packet.self) {
+            lazyValue = try TimingPayload(packed)
+        } else {
+            direct = try value.decode([TranscriptCue].self)
+        }
+    }
+
+    static let local = CodingUserInfoKey(rawValue: "iscribr.library.timing")!
+    func encode(to encoder: Encoder) throws {
+        var value = encoder.singleValueContainer()
+        if encoder.userInfo[Self.local] as? Bool == true {
+            if let lazyValue { try value.encode(lazyValue.packet); return }
+            if let direct, direct.count > 24, let compact = try TimingPayload.pack(direct) {
+                try value.encode(compact)
+                return
+            }
+        }
+        if let lazyValue, lazyValue.read() == nil { throw CocoaError(.fileReadCorruptFile) }
+        try value.encode(wrappedValue)
+    }
+    var absent: Bool { direct == nil && lazyValue == nil }
+    static func == (a: Self, b: Self) -> Bool {
+        if a.lazyValue === b.lazyValue { return a.direct == b.direct }
+        if let x = a.lazyValue, let y = b.lazyValue, x.packet == y.packet { return true }
+        return a.wrappedValue == b.wrappedValue
+    }
+}
+
+extension KeyedDecodingContainer {
+    func decode(_ type: StoredTiming.Type, forKey key: Key) throws -> StoredTiming {
+        try decodeIfPresent(type, forKey: key) ?? StoredTiming(wrappedValue: nil)
+    }
+}
+extension KeyedEncodingContainer {
+    mutating func encode(_ timing: StoredTiming, forKey key: Key) throws {
+        if !timing.absent { try timing.encode(to: superEncoder(forKey: key)) }
+    }
+}
+
+private final class TimingPayload: @unchecked Sendable {
+    struct Packet: Codable, Equatable, Sendable {
+        let deflateV1: Data
+        let bytes: Int
+        let digest: Data
+    }
+    let packet: Packet
+    private let lock = NSLock()
+    private var decoded: [TranscriptCue]?
+    private var raw: Data?
+    private static let maxBytes = 64 * 1024 * 1024
+
+    static func pack(_ cues: [TranscriptCue]) throws -> Packet? {
+        #if canImport(Compression) && canImport(CryptoKit)
+        let data = try JSONEncoder().encode(cues)
+        guard (4096...maxBytes).contains(data.count) else { return nil }
+        var output = Data(count: data.count / 2)
+        let count = output.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) in
+            data.withUnsafeBytes { (src: UnsafeRawBufferPointer) in
+                compression_encode_buffer(dst.bindMemory(to: UInt8.self).baseAddress!, dst.count,
+                                          src.bindMemory(to: UInt8.self).baseAddress!, src.count, nil, COMPRESSION_ZLIB)
+            }
+        }
+        guard count > 0 else { return nil }
+        return Packet(deflateV1: output.prefix(count), bytes: data.count, digest: Data(SHA256.hash(data: data)))
+        #else
+        return nil
+        #endif
+    }
+
+    init(_ packet: Packet) throws {
+        self.packet = packet
+        #if canImport(Compression) && canImport(CryptoKit)
+        guard (4096...Self.maxBytes).contains(packet.bytes), !packet.deflateV1.isEmpty else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        var data = Data(count: packet.bytes + 1)
+        let n = data.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) in
+            packet.deflateV1.withUnsafeBytes { (src: UnsafeRawBufferPointer) in
+                compression_decode_buffer(dst.bindMemory(to: UInt8.self).baseAddress!, dst.count,
+                                          src.bindMemory(to: UInt8.self).baseAddress!, src.count, nil, COMPRESSION_ZLIB)
+            }
+        }
+        guard n == packet.bytes else { throw CocoaError(.fileReadCorruptFile) }
+        data.removeLast()
+        guard Data(SHA256.hash(data: data)) == packet.digest else { throw CocoaError(.fileReadCorruptFile) }
+        raw = data
+        #else
+        throw CocoaError(.fileReadCorruptFile)
+        #endif
+    }
+
+    func read() -> [TranscriptCue]? {
+        lock.withLock {
+            if let raw {
+                decoded = try? JSONDecoder().decode([TranscriptCue].self, from: raw)
+                self.raw = nil
+            }
+            return decoded
+        }
     }
 }

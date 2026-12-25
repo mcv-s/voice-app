@@ -17,7 +17,14 @@ struct LiveAudioSlice: Sendable {
 struct CaptionResult: Sendable { let lines: [RecognitionLine] }
 final class AudioCapture: @unchecked Sendable {
     private var next = 0
+    private let phrase: Bool
+    init(phrase: Bool = false) { self.phrase = phrase }
     func takeLatest(final: Bool = false) throws -> LiveAudioSlice? {
+        if phrase {
+            guard next == 0 else { return nil }
+            next += 1
+            return LiveAudioSlice(samples: Array(repeating: 0.05, count: 16000), startFrame: 0)
+        }
         guard next < 80 else { return nil }
         defer { next += 1 }
         return LiveAudioSlice(samples: [Float(next)], startFrame: next * 1600, skippedFrames: next == 10 ? 1600 : 0)
@@ -31,6 +38,9 @@ actor CaptionEngine {
     }
     func accept(_ samples: [Float], final: Bool = false) throws -> CaptionResult {
         if final { return CaptionResult(lines: []) }
+        if samples.count == 16000 {
+            return CaptionResult(lines: [RecognitionLine(id: "phrase", text: "hear we go", start: 0, end: 1, complete: true)])
+        }
         let n = Int(samples[0])
         return CaptionResult(lines: [RecognitionLine(id: String(n), text: "turn \(n)",
             start: Double(n)/10, end: Double(n+1)/10, complete: true)])
@@ -50,6 +60,35 @@ struct AdaptiveTests {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
+        let prefName = UUID().uuidString
+        let preferences = UserDefaults(suiteName: prefName)!
+        defer { preferences.removePersistentDomain(forName: prefName) }
+        precondition(ListeningProfile.saved(preferences) == .automatic)
+        preferences.set(true, forKey: "ambientListening")
+        precondition(ListeningProfile.saved(preferences) == .meeting)
+        preferences.set(false, forKey: "ambientListening")
+        precondition(ListeningProfile.saved(preferences) == .conversation)
+        preferences.set("lecture", forKey: "listeningProfile")
+        precondition(ListeningProfile.saved(preferences) == .lecture)
+        let tone = (0..<16000).map { Float(0.0015) * sin(Float($0) * 0.14) }
+        for mode in ListeningProfile.allCases {
+            var dsp = SpeechLeveler()
+            let enhanced = dsp.process(tone, mode: mode)
+            precondition(enhanced.count == tone.count)
+            if mode == .original || mode == .speakerphone { precondition(enhanced == tone) }
+            else { precondition(enhanced.max()! > tone.max()!) }
+            let loud = dsp.process(tone.map { $0 * 650 }, mode: mode)
+            precondition(loud.allSatisfy { $0.isFinite && abs($0) <= 1 })
+        }
+        let tokens = Data(#"{"model":{"vocab":{"▁hello":2,"<0xC3>":3,"<0xA9>":4}},"added_tokens":[{"id":1,"content":"special","special":true}]}"#.utf8)
+        let vocab = try SpeechVocabulary(ctc: tokens)
+        let decodedWords = try vocab.decode([1,2,2,0,2,3,4], ctc: true)
+        precondition(decodedWords == " hello helloé")
+        let multilingual = try SpeechVocabulary(sentencePieces: Data(#"{"0":"<unk>","1":"<fr>","2":"▁oui"}"#.utf8), excluding: [1])
+        let french = try multilingual.decode([1,2,2], ctc: false)
+        precondition(french == " oui oui")
+        print("PASS six listening modes, legacy preferences, quiet gain, loud limiting, CTC blanks, UTF-8 and language tags")
+
         let pipe = SpeechPipe()
         let producer = Task {
             for i in 0..<85 { try await pipe.append(Array(repeating: Float(i), count: 16000)) }
@@ -72,6 +111,16 @@ struct AdaptiveTests {
         precondition(SpeechActivity.range(quiet).isEmpty)
         quiet[24000] = 0.00003
         precondition(SpeechActivity.range(quiet) == 20000..<28001)
+        var seed: UInt32 = 2017
+        let hiss: [Float] = (0..<48000).map { _ in
+            seed = seed &* 1664525 &+ 1013904223
+            return seed >> 31 == 0 ? 0.0002 : -0.0002
+        }
+        precondition(SpeechActivity.range(hiss).isEmpty)
+        let surrounded = hiss + tone + hiss
+        let retained = SpeechActivity.range(surrounded)
+        precondition(retained.lowerBound == 40000 && retained.upperBound == 72000)
+        precondition(SpeechActivity.range(tone + tone + tone) == 0..<48000)
         print("PASS bounded PCM overlap, retry, final tail, cancellation and quiet speech")
 
         let url = dir.appendingPathComponent("provisional")
@@ -197,6 +246,64 @@ struct AdaptiveTests {
         precondition(issue == nil && finished.text == restoredLive.text && restoredLive.duration == 8)
         print("PASS stalled live display, capture drain, skipped frames, last saved audio position")
 
+        if !WorkloadBudget.constrained {
+            let take = Transcript(text: "", unfinished: true, duration: 0)
+            _ = try await writer.save(take, blocks: [], elapsed: 0)
+            let pipeline = LiveCaptionSession(id: take.id, audio: AudioCapture(phrase: true),
+                recorder: RefinementAudio(savedFrames: 16000), engine: CaptionEngine(), writer: writer,
+                sentenceCase: false, secondPass: { pcm, block in
+                    precondition(pcm.count == 16000 && block.text == "hear we go")
+                    return [TranscriptCue(start: 0, end: 1, text: "Here we go.")]
+                })
+            let runner = Task { try await pipeline.run() }
+            let limit = Task {
+                try await Task.sleep(nanoseconds: 3_000_000_000)
+                await pipeline.stop()
+            }
+            for await frame in pipeline.frames where frame.blocks.first?.firstPass != nil { break }
+            limit.cancel()
+            await pipeline.stop()
+            try await runner.value
+            let (saved, failure) = await pipeline.finish(take, elapsed: 1)
+            let recovered = try RecordingCheckpoint.recover(RecordingCheckpoint.metadata(in: dir, id: take.id))
+            precondition(failure == nil && recovered.text == "Here we go." && recovered.originalText == "hear we go")
+            precondition(saved.text == recovered.text && saved.originalText == recovered.originalText)
+            print("PASS progressive session, bounded audio window, correction and first-pass recovery")
+        }
+
+        var longSession = CaptionTimeline()
+        for i in 0..<10000 {
+            _ = longSession.update([RecognitionLine(id: String(i), text: "phrase \(i)", start: Double(i),
+                end: Double(i+1), complete: i < 9999)], sentenceCase: false)
+        }
+        let displayed = longSession.blocks
+        _ = longSession.takeChanges()
+        _ = longSession.update([RecognitionLine(id: "64", text: "phrase 64", start: 64, end: 65, complete: true, speaker: 3),
+            RecognitionLine(id: "9999", text: "final", start: 9999, end: 10000, complete: true)], sentenceCase: false)
+        precondition(displayed[64].speaker == nil && displayed.last?.text == "phrase 9999")
+        precondition(longSession.blocks[64].speaker == 3 && longSession.blocks.last?.text == "final")
+        precondition(Set(longSession.takeChanges().keys) == [64, 9999])
+        print("PASS 10,000 caption rows, immutable display snapshots and out-of-order speaker edits")
+
+        var corrected = CaptionTimeline()
+        _ = corrected.update([RecognitionLine(id: "stable", text: "my first words", start: 1, end: 3, complete: true)], sentenceCase: false)
+        let phrase = corrected.blocks[0]
+        let fixed = TranscriptCue(start: 1, end: 3, text: "My first words.", words: [
+            TranscriptWord(start: 1, end: 1.4, text: "My"), TranscriptWord(start: 1.4, end: 2, text: "first"),
+            TranscriptWord(start: 2, end: 3, text: "words.")])
+        precondition(!corrected.refine(phrase, with: []))
+        precondition(!corrected.refine(phrase, with: [TranscriptCue(start: 0, end: 3, text: fixed.text)]))
+        _ = corrected.update([RecognitionLine(id: "stable", text: phrase.text, start: 1, end: 3, complete: true, speaker: 3)], sentenceCase: false)
+        precondition(corrected.refine(phrase, with: [fixed]))
+        precondition(!corrected.refine(phrase, with: [fixed]))
+        let refined = Transcript(text: "", unfinished: true, duration: 0)
+        _ = try await writer.save(refined, blocks: [], elapsed: 0)
+        try await writer.record(refined.id, changes: corrected.takeChanges(), elapsed: 3, writtenFrames: 48000)
+        let reread = try RecordingCheckpoint.recover(RecordingCheckpoint.metadata(in: dir, id: refined.id))
+        precondition(reread.text == fixed.text && reread.originalText == phrase.text)
+        precondition(reread.cues?[0].words == fixed.words && reread.cues?[0].speaker == 3)
+        print("PASS recovered first and refined text, actual word boundaries, late speaker updates and stale result rejection")
+        _ = try await writer.save(recording, blocks: [], elapsed: 0)
         var timeline = CaptionTimeline()
         for index in 0..<72 {
             let line = RecognitionLine(id: String(index), text: "line " + String(index), start: Double(index), end: Double(index+1), complete: true)
@@ -295,6 +402,10 @@ struct AdaptiveTests {
         for time in [0.7, 0.72] { profile.record(time, for: candidates[1]) }
         precondition(profile.winner(among: candidates) == candidates[0])
         profile.record(1.8, for: candidates[1])
+        profile.comparePreparation(for: candidates[0], serial: [2, 1, 1], overlapped: [1.3, 1.4, 1.3], equivalent: true)
+        precondition(profile.prefersSerial(candidates[0]) && !profile.prefersSerial(candidates[1]))
+        profile.comparePreparation(for: candidates[1], serial: [2, 2, 2], overlapped: [1, 1, 1], equivalent: false)
+        precondition(profile.prefersSerial(candidates[1]))
         let decoded = try JSONDecoder().decode(Calibration.self, from: JSONEncoder().encode(profile))
         precondition(decoded.winner(among: candidates) == candidates[1])
         precondition(decoded.winner(among: [candidates[0]]) == candidates[0])

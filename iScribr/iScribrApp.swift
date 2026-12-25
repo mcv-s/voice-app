@@ -15,10 +15,11 @@ struct iScribrApp: App {
                 .modifier(PortraitFlip())
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
                     InferenceCalibration.shared.cancel()
+                    store.releaseCorrectionResources()
                     Task { await InferenceCoordinator.shared.restrictTemporarily(); await SenseVoiceNeuralCache.shared.evict() }
                 }
                 .onChange(of: scenePhase) { phase in
-                    if phase != .active { InferenceCalibration.shared.cancel(); store.flushRecordingProgress() }
+                    if phase != .active { InferenceCalibration.shared.cancel(); store.flushRecordingProgress(); store.releaseCorrectionResources() }
                     if phase == .active {
                         store.expireRecentlyDeleted()
                         store.cloudSync.syncNow()

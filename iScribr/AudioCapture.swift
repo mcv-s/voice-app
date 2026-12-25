@@ -34,8 +34,10 @@ final class AudioCapture: @unchecked Sendable {
     private var lastReadFrame = 0
     private var paused = false
     private var muted = false
-    private var ambient = false
-    private var ambientGain: Float = 1
+    private var profile: ListeningProfile = .original
+    private var leveler = SpeechLeveler()
+    private let processing = NSLock()
+    private var chunkFrames = 1600
     private var restartRequested = false
     #if DEBUG
     private var fixtureTask: Task<Void, Never>?
@@ -44,7 +46,9 @@ final class AudioCapture: @unchecked Sendable {
 
     private func reset(bufferedCaptions: Bool) {
         lock.lock(); defer { lock.unlock() }
-        maxBufferedFrames = 16_000 * (bufferedCaptions ? 12 : 2)
+        maxBufferedFrames = 16_000 * (bufferedCaptions ? (WorkloadBudget.constrained ? 6 : 12) : 2)
+        chunkFrames = bufferedCaptions || WorkloadBudget.constrained ? 1600 : 800
+        leveler = SpeechLeveler()
         samples = []; readOffset = 0; firstBufferedFrame = 0; lastReadFrame = 0; heldPeak = 0; receivedBuffers = 0; convertedFrames = 0; captureError = nil
     }
 
@@ -77,31 +81,106 @@ final class AudioCapture: @unchecked Sendable {
             return
         }
         #endif
-        let engine = AVAudioEngine(); self.engine = engine
         let session = AVAudioSession.sharedInstance()
-        // Use the system's standard recording processing for saved audio and captions.
-        try session.setCategory(.record, mode: .default, options: [])
-        try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
-        try session.setActive(true)
-        let input = engine.inputNode
-        if input.isVoiceProcessingEnabled { try input.setVoiceProcessingEnabled(false) }
-        if ambient, let port = session.currentRoute.inputs.first, port.portType == .builtInMic,
-           let source = port.dataSources?.first(where: { $0.supportedPolarPatterns?.contains(.omnidirectional) == true }) {
-            try? source.setPreferredPolarPattern(.omnidirectional)
-            try? port.setPreferredDataSource(source)
+        let mode = lock.withLock { profile }
+        try startMicrophone(session, requested: mode, bufferedCaptions: bufferedCaptions, fallback: false)
+    }
+
+    private func startMicrophone(_ session: AVAudioSession, requested mode: ListeningProfile,
+                                 bufferedCaptions: Bool, fallback: Bool) throws {
+        var engine = AVAudioEngine()
+        var applied: ListeningProfile = fallback ? .automatic : mode
+        let priorInput = session.currentRoute.inputs.first
+        var options: AVAudioSession.CategoryOptions = []
+        if priorInput?.portType == .bluetoothHFP {
+            if #available(iOS 26, *) { options.insert(.allowBluetoothHFP) }
+            else { options.insert(.allowBluetooth) }
         }
+        func configure(_ requested: ListeningProfile) throws {
+            if requested == .speakerphone {
+                try session.setCategory(.playAndRecord, mode: .videoChat, options: [.defaultToSpeaker])
+            } else {
+                try session.setCategory(.record, mode: requested == .original ? .measurement : .default, options: options)
+            }
+            try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
+            try session.setActive(true)
+            if requested == .speakerphone {
+                guard session.currentRoute.inputs.first?.portType == .builtInMic else {
+                    throw CaptionError.message("Voice processing requires the built-in microphone.")
+                }
+                try engine.inputNode.setVoiceProcessingEnabled(true)
+                guard engine.inputNode.isVoiceProcessingEnabled else { throw CaptionError.message("Voice processing unavailable.") }
+            }
+        }
+        if mode == .speakerphone, let port = priorInput, port.portType != .builtInMic {
+            applied = .automatic
+        }
+        do { try configure(applied) }
+        catch {
+            guard applied == .speakerphone || applied == .original else { throw error }
+            engine = AVAudioEngine()
+            applied = .automatic
+            try configure(applied)
+        }
+        var route = session.currentRoute.inputs.first
+        if let port = route, port.portType == .builtInMic {
+            let sources = port.dataSources ?? []
+            var request: (AVAudioSessionDataSourceDescription, AVAudioSession.PolarPattern)?
+            if applied == .meeting, let source = sources.first(where: { $0.supportedPolarPatterns?.contains(.omnidirectional) == true }) {
+                request = (source, .omnidirectional)
+            } else if applied == .lecture {
+                for pattern in [AVAudioSession.PolarPattern.cardioid, .subcardioid] {
+                    if let rear = sources.first(where: { $0.orientation == .back && $0.supportedPolarPatterns?.contains(pattern) == true }) {
+                        request = (rear, pattern)
+                        break
+                    }
+                }
+            }
+            if let (source, pattern) = request {
+                do {
+                    try source.setPreferredPolarPattern(pattern)
+                    try port.setPreferredDataSource(source)
+                } catch {
+                    try? source.setPreferredPolarPattern(nil)
+                    try? port.setPreferredDataSource(nil)
+                }
+            } else if applied != .speakerphone {
+                try? port.selectedDataSource?.setPreferredPolarPattern(nil)
+                try? port.setPreferredDataSource(nil)
+            }
+            route = session.currentRoute.inputs.first
+        }
+        let selected = route?.selectedDataSource
+        let pattern = selected?.selectedPolarPattern
+        let description = pattern == .omnidirectional ? "Omni" :
+            pattern == .cardioid || pattern == .subcardioid ? "Directional" :
+            applied == .speakerphone ? "Voice processing" : "System"
+        self.engine = engine
+        let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
         let (target, converter) = try Self.makeConverter(format)
         reset(bufferedCaptions: bufferedCaptions)
         lock.lock()
-        inputName = session.currentRoute.inputs.map(\.portName).joined(separator: ", ")
+        profile = applied
+        inputName = [route?.portName, selected?.dataSourceName, description, applied == mode ? nil : "Automatic fallback"]
+            .compactMap { $0 }.joined(separator: " · ")
         lock.unlock()
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+        input.installTap(onBus: 0, bufferSize: chunkFrames == 800 ? 1024 : 2048, format: format) { [weak self] buffer, _ in
             self?.consume(buffer, target: target, converter: converter)
         }
         tapped = true
         engine.prepare()
-        do { try engine.start() } catch { stop(); throw error }
+        do { try engine.start() }
+        catch {
+            guard !fallback, applied == .speakerphone || applied == .original,
+                  lock.withLock({ convertedFrames == 0 }) else { stop(); throw error }
+            engine.stop()
+            input.removeTap(onBus: 0)
+            tapped = false
+            self.engine = nil
+            try? session.setActive(false)
+            try startMicrophone(session, requested: mode, bufferedCaptions: bufferedCaptions, fallback: true)
+        }
     }
 
     private static func makeConverter(_ format: AVAudioFormat) throws -> (AVAudioFormat, AVAudioConverter) {
@@ -115,15 +194,16 @@ final class AudioCapture: @unchecked Sendable {
         return (target, converter)
     }
 
-    func setControls(paused: Bool, muted: Bool, ambient: Bool) {
+    func setControls(paused: Bool, muted: Bool, profile: ListeningProfile) {
         lock.lock(); defer { lock.unlock() }
         if self.paused && !paused { restartRequested = true }
-        self.paused = paused; self.muted = muted; self.ambient = ambient
+        self.paused = paused; self.muted = muted
+        if !tapped { self.profile = profile }
         if paused || muted { heldPeak = 0 }
     }
     private func consume(_ buffer: AVAudioPCMBuffer, target: AVAudioFormat, converter: AVAudioConverter) {
         lock.lock()
-        let paused = self.paused, muted = self.muted, ambient = self.ambient
+        let paused = self.paused, muted = self.muted
         lock.unlock()
         guard !paused else { return }
         var peak: Float = 0
@@ -150,12 +230,6 @@ final class AudioCapture: @unchecked Sendable {
         guard let channel = output.floatChannelData?[0] else { return }
         var values = Array(UnsafeBufferPointer(start: channel, count: Int(output.frameLength)))
         if muted { values = [Float](repeating: 0, count: values.count) }
-        else if ambient && !values.isEmpty {
-            let rms = sqrt(values.reduce(Float(0)) { $0 + $1 * $1 } / Float(values.count))
-            let desired = min(6, max(1, 0.055 / max(rms, 0.002)))
-            ambientGain = ambientGain * 0.8 + desired * 0.2
-            values = values.map { max(-0.98, min(0.98, $0 * ambientGain)) }
-        } else { ambientGain = 1 }
         // Persist every frame independently, even when recognition is slow.
         guard audioSink?(values) != false else { return }
         convertedFrames += values.count
@@ -169,16 +243,24 @@ final class AudioCapture: @unchecked Sendable {
     }
 
     func takeLatest(final: Bool = false) throws -> LiveAudioSlice? {
-        lock.lock(); defer { lock.unlock() }
-        if let captureError { throw CaptionError.message(captureError) }
+        lock.lock()
+        if let captureError { lock.unlock(); throw CaptionError.message(captureError) }
         let unread = samples.count - readOffset
-        let count = final ? min(unread, 1600) : 1600
-        guard count > 0, unread >= count else { return nil }
+        let count = final ? min(unread, chunkFrames) : chunkFrames
+        guard count > 0, unread >= count else { lock.unlock(); return nil }
         let start = firstBufferedFrame
         let result = LiveAudioSlice(samples: Array(samples[readOffset..<(readOffset + count)]), startFrame: start, skippedFrames: max(0, start - lastReadFrame), restartStream: restartRequested)
         readOffset += count; firstBufferedFrame += count; lastReadFrame = firstBufferedFrame; restartRequested = false
         compactSamples()
-        return result
+        let mode = profile
+        lock.unlock()
+        return processing.withLock {
+            if result.restartStream || result.skippedFrames > 0 || result.samples.allSatisfy({ $0 == 0 }) {
+                leveler = SpeechLeveler()
+            }
+            return LiveAudioSlice(samples: leveler.process(result.samples, mode: mode), startFrame: result.startFrame,
+                                  skippedFrames: result.skippedFrames, restartStream: result.restartStream)
+        }
     }
 
     func take(final: Bool = false) throws -> [Float]? {
@@ -190,6 +272,10 @@ final class AudioCapture: @unchecked Sendable {
             samples.removeFirst(readOffset)
             readOffset = 0
         }
+    }
+
+    var refinementAvailable: Bool {
+        lock.withLock { !paused && !muted && captureError == nil && samples.count - readOffset < 4800 }
     }
 
     func microphoneSnapshot() -> MicrophoneSnapshot {
@@ -294,13 +380,13 @@ extension AudioCapture {
         }
         func rms(_ samples: [Float]) -> Float { sqrt(samples.reduce(0) { $0 + $1 * $1 } / Float(max(1, samples.count))) }
         feed(10); let normal = rms(try drain())
-        capture.setControls(paused: false, muted: false, ambient: true); feed(10)
+        capture.setControls(paused: false, muted: false, profile: .meeting); feed(10)
         let ambient = rms(try drain())
-        capture.setControls(paused: false, muted: true, ambient: true); feed(10)
+        capture.setControls(paused: false, muted: true, profile: .meeting); feed(10)
         let muted = rms(try drain()); let before = capture.microphoneSnapshot().convertedFrames
-        capture.setControls(paused: true, muted: true, ambient: true); feed(5)
+        capture.setControls(paused: true, muted: true, profile: .meeting); feed(5)
         let paused = capture.microphoneSnapshot().convertedFrames == before
-        capture.setControls(paused: false, muted: false, ambient: false); feed(1)
+        capture.setControls(paused: false, muted: false, profile: .conversation); feed(1)
         let resumed = try capture.takeLatest()?.restartStream == true
         guard let url = await recorder.close() else { return false }
         defer { try? FileManager.default.removeItem(at: url) }

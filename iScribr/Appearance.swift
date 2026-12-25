@@ -59,42 +59,43 @@ struct BetaPage: View {
 
 struct ListeningModeButton: View {
     @EnvironmentObject private var store: VoiceStore
-    @AppStorage("didExplainListeningToggle") private var didExplain = false
-    @State private var showingHelp = false
-
-    private static let sound: SystemSoundID? = {
-        guard let url = Bundle.main.url(forResource: "ListeningMode", withExtension: "wav") else { return nil }
-        var id: SystemSoundID = 0
-        return AudioServicesCreateSystemSoundID(url as CFURL, &id) == noErr ? id : nil
-    }()
-
     var body: some View {
-        Button {
-            store.ambientListening.toggle()
-            if let sound = Self.sound { AudioServicesPlaySystemSound(sound) }
-            if !didExplain { didExplain = true; showingHelp = true }
+        Menu {
+            Picker("Listening mode", selection: $store.listeningProfile) {
+                ForEach(ListeningProfile.allCases) { mode in
+                    Label(mode.title, systemImage: mode.icon).tag(mode)
+                }
+            }
         } label: {
-            Label(store.ambientListening ? "Ambient" : "Conversation",
-                  systemImage: store.ambientListening ? "ear" : "person.2")
+            Label(store.listeningProfile.title, systemImage: store.listeningProfile.icon)
                 .labelStyle(.iconOnly).frame(minWidth: 32, minHeight: 44).contentShape(Rectangle())
         }
-        .accessibilityHint("Switches between ambient and conversation listening")
-        .popover(isPresented: $showingHelp, arrowEdge: .bottom) {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Listening mode").font(.headline)
-                Text("Conversation is for nearby voices. Ambient boosts quieter, more distant voices and picks up more background sound.")
-                    .font(.subheadline)
-                Button("Got it") { showingHelp = false }.buttonStyle(.bordered)
-            }
-            .padding().frame(idealWidth: 280, maxWidth: 310)
-            .presentationCompactAdaptation(.popover)
-        }
+        .disabled(store.recording || store.busy)
+        .accessibilityLabel("Listening mode, " + store.listeningProfile.title)
+        .accessibilityHint(store.listeningProfile.detail)
     }
 }
+
 struct ListeningModeOptions: View {
     @EnvironmentObject private var store: VoiceStore
+    @AppStorage("progressiveModel") private var refinement = ""
+    private var choices: [CaptionModel] {
+        CaptionModel.allCases.filter { $0.supportsSecondPass && ModelCatalog.installed($0) }
+    }
     var body: some View {
-        Picker("Listening mode", selection: $store.ambientListening) { Text("Conversation").tag(false); Text("Ambient").tag(true) }
-        Text("Ambient lifts quiet and distant sound for rooms, TV and public spaces. It also picks up more background noise. Both modes use unfiltered microphone input.").font(.footnote).foregroundColor(.secondary)
+        Picker("Listening mode", selection: $store.listeningProfile) {
+            ForEach(ListeningProfile.allCases) { mode in Text(mode.title).tag(mode) }
+        }.disabled(store.recording || store.busy)
+        Text(store.listeningProfile.detail).font(.footnote).foregroundColor(.secondary)
+        Picker("Refine live captions", selection: $refinement) {
+            Text("Off").tag("")
+            ForEach(choices) { model in Text(model.title).tag(model.id) }
+            if !refinement.isEmpty && !choices.contains(where: { $0.id == refinement }) {
+                Text("Model unavailable").tag(refinement)
+            }
+        }.disabled(store.recording || store.busy)
+        Text(choices.isEmpty ? "Download an offline speech model to refine completed captions." :
+            "Rechecks completed phrases while recording when resources allow. The first transcript is kept.")
+            .font(.footnote).foregroundColor(.secondary)
     }
 }

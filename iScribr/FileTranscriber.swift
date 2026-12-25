@@ -82,8 +82,13 @@ actor FileTranscriber {
         let seconds = mediaDuration.flatMap { $0.isFinite && $0 > 0 && $0 < 1e10 ? $0 : nil } ?? 0
         let segmented = !ProcessInfo.processInfo.arguments.contains("--single-file-checkpoints")
         let missing = directAudio == nil && !FileManager.default.fileExists(atPath: normalized.path)
-        let canStream = !RuntimeSelection.serialAudio && missing && segmented && checkpointURL != nil && previous == nil &&
+        var canStream = !RuntimeSelection.serialAudio && missing && segmented && checkpointURL != nil && previous == nil &&
             seconds > 0 && !ProcessInfo.processInfo.arguments.contains("--serial-audio")
+        if canStream {
+            let hardware = await HardwareMonitor.snapshot()
+            let serial = await InferenceCoordinator.shared.prefersSerial(model, on: hardware, duration: seconds)
+            if serial { canStream = false }
+        }
         let pipe = canStream ? SpeechPipe() : nil
         let decode: @Sendable () async throws -> Void = {
             let staging = normalized.deletingPathExtension().appendingPathExtension("preparing.caf")
@@ -385,6 +390,12 @@ actor FileTranscriber {
             if reusesModels { cached = (model, .offline(decoder)) }
         }
         var prepared = false
+        // For a fresh stream the independent producer is already decoding media.
+        // Use its first window to warm the recognizer, never start a second model.
+        if audio.provisional && RuntimeSelection.calibration == nil && !WorkloadBudget.constrained {
+            try await decoder.prepareBuffered(model: model)
+            prepared = true
+        }
         var progress = progress
         while progress.state.nextSample < audio.length {
             try Task.checkCancellation()
@@ -534,10 +545,19 @@ actor FileTranscriber {
 /// decode. The producer only touches SpeechPipe, never this cursor.
 final class WindowAudio {
     private let file: AVAudioFile?
+    private var memory: [Float]?
     private let pipe: SpeechPipe?
     private var buffer: AVAudioPCMBuffer?
     private(set) var length: Int64
     private(set) var provisional: Bool
+
+    init(samples: [Float]) {
+        file = nil
+        pipe = nil
+        memory = samples
+        length = Int64(samples.count)
+        provisional = false
+    }
 
     init(file: AVAudioFile) {
         self.file = file
@@ -554,6 +574,10 @@ final class WindowAudio {
     }
 
     func read(from first: Int64, count: Int64) async throws -> [Float] {
+        if let memory {
+            guard first >= 0, first < length, count > 0 else { throw CaptionError.message("Invalid phrase boundary.") }
+            return Array(memory[Int(first)..<Int(min(length, first + count))])
+        }
         if let pipe {
             let block = try await pipe.read(from: first, count: count)
             if let total = block.total {
@@ -573,3 +597,28 @@ final class WindowAudio {
         return try FileTranscriber.read(file, into: buffer, count: min(count, length - first))
     }
 }
+
+#if canImport(Darwin)
+import Darwin
+
+enum MediaImport {
+    /// An APFS clone has an independent inode, so deleting or editing either
+    /// copy cannot invalidate a queued recording. Never hard-link user files.
+    static func copy(_ source: URL, to destination: URL, candidates: [URL]) throws {
+        let files = FileManager.default
+        let keys: Set<URLResourceKey> = [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]
+        if let original = try? source.resourceValues(forKeys: keys),
+           original.isRegularFile == true, original.isSymbolicLink != true, let size = original.fileSize {
+            for other in candidates.prefix(8) {
+                try Task.checkCancellation()
+                guard let info = try? other.resourceValues(forKeys: keys), info.isRegularFile == true,
+                      info.isSymbolicLink != true, info.fileSize == size,
+                      files.contentsEqual(atPath: source.path, andPath: other.path) else { continue }
+                if clonefile(other.path, destination.path, 0) == 0 { return }
+                break
+            }
+        }
+        try files.copyItem(at: source, to: destination)
+    }
+}
+#endif

@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Export one isolated iScribr SQLite snapshot to a NEW directory for downgrade QA."""
 import argparse
+import base64
+import hashlib
+import zlib
 import json
 import pathlib
 import sqlite3
@@ -24,6 +27,17 @@ def export(database, destination):
             item = row["job"] if name == "mac-queue.json" else row
             if item["id"] != key:
                 raise ValueError("Mismatched row ID")
+            transcript = item if name == "transcripts.json" else item.get("transcript")
+            if transcript and isinstance(transcript.get("cues"), dict):
+                packet = transcript["cues"]
+                length = packet["bytes"]
+                if not 4096 <= length <= 64 * 1024 * 1024:
+                    raise ValueError("Invalid timing data length")
+                unpack = zlib.decompressobj(-15)
+                raw = unpack.decompress(base64.b64decode(packet["deflateV1"]), length + 1)
+                if len(raw) != length or hashlib.sha256(raw).digest() != base64.b64decode(packet["digest"]):
+                    raise ValueError("Corrupt timing data")
+                transcript["cues"] = json.loads(raw)
             return row
         groups = [[read(key) for key in group] for group in layout]
         if pending or not groups:

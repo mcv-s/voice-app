@@ -171,6 +171,8 @@ final class UploadQueue: ObservableObject {
                 ids.append(existing.id); continue
             }
             do {
+                let candidates = jobs.reversed().filter { $0.name == url.lastPathComponent && $0.file == URL(fileURLWithPath: $0.file).lastPathComponent }
+                    .prefix(8).map { Self.directory.appendingPathComponent($0.file) }
                 var job = try await Task.detached(priority: .userInitiated) {
                     let access = url.startAccessingSecurityScopedResource()
                     defer { if access { url.stopAccessingSecurityScopedResource() } }
@@ -183,12 +185,12 @@ final class UploadQueue: ObservableObject {
                         var coordinationError: NSError?
                         var copyError: Error?
                         NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { source in
-                            do { try FileManager.default.copyItem(at: source, to: destination) }
+                            do { try MediaImport.copy(source, to: destination, candidates: candidates) }
                             catch { copyError = error }
                         }
                         if let error = copyError ?? coordinationError { throw error }
                     } else {
-                        try FileManager.default.copyItem(at: url, to: destination)
+                        try MediaImport.copy(url, to: destination, candidates: candidates)
                     }
                     try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: destination.path)
                     return UploadJob(id: id, name: url.lastPathComponent, file: file, model: model, status: enqueue ? .queued : .ready)

@@ -6,6 +6,10 @@ private struct Entry: LibraryRow {
     var date = Date()
 }
 
+extension Transcript: LibraryRow {
+    var searchableText: String { text }
+}
+
 @main
 enum StoreTests {
     @MainActor static func main() async throws {
@@ -82,6 +86,46 @@ enum StoreTests {
         let empty = try reopened()
         precondition(empty == [[], []])
         print("PASS reset closes handles, missing database rejects stale legacy restore, two empty lists survive reset")
+
+        var timings: [TranscriptCue] = []
+        for i in 0..<800 {
+            let word = TranscriptWord(start: Double(i), end: Double(i + 1), text: "The same words.")
+            timings.append(TranscriptCue(start: word.start, end: word.end, text: word.text, words: [word]))
+        }
+        let item = Transcript(text: "Timing fixture", cues: timings, duration: 800)
+        let plain = try JSONEncoder().encode(item)
+        let local = JSONEncoder()
+        local.userInfo[StoredTiming.local] = true
+        let packed = try local.encode(item)
+        let localReader = JSONDecoder()
+        localReader.userInfo[StoredTiming.local] = true
+        let fresh = try localReader.decode(Transcript.self, from: packed)
+        let interchanged = try JSONDecoder().decode(Transcript.self, from: JSONEncoder().encode(fresh))
+        precondition(fresh == item && interchanged == item)
+        #if canImport(Compression) && canImport(CryptoKit)
+        precondition(packed.count < plain.count / 2)
+        var object = try JSONSerialization.jsonObject(with: packed) as! [String: Any]
+        var packet = object["cues"] as! [String: Any]
+        packet["digest"] = "AA=="
+        object["cues"] = packet
+        let damaged = try JSONSerialization.data(withJSONObject: object)
+        precondition((try? localReader.decode(Transcript.self, from: damaged)) == nil)
+        print("PASS packed cue integrity, deferred access and standard external JSON", plain.count, packed.count)
+        #endif
+        let history = dir.appendingPathComponent("transcripts.json")
+        let records = IndexedArchive<Transcript>()
+        _ = try records.open(history) { [[item], []] }
+        let target = dir.appendingPathComponent("timing-export")
+        let downgrade = Process()
+        downgrade.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        downgrade.arguments = ["python3", "scripts/export-legacy-archive.py", history.path + ".sqlite3", target.path]
+        try downgrade.run()
+        downgrade.waitUntilExit()
+        precondition(downgrade.terminationStatus == 0)
+        let historyData = try Data(contentsOf: target.appendingPathComponent("transcripts.json"))
+        let result = try JSONDecoder().decode([Transcript].self, from: historyData)
+        precondition(result == [item])
+        print("PASS transcript timing round trip through the downgrade exporter")
 
         let bad = dir.appendingPathComponent("corrupt.json")
         let db = bad.appendingPathExtension("sqlite3")

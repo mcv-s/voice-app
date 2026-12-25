@@ -96,6 +96,9 @@ final class InferenceCalibration {
         var reference: FileTranscription?
         let plans = await coordinator.options(model, on: hardware)
         let deadline = ProcessInfo.processInfo.systemUptime + 90
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
         for plan in plans {
             let worker = FileTranscriber(reusesModels: true)
             var candidate = profile
@@ -125,6 +128,37 @@ final class InferenceCalibration {
             catch {
                 if plan == plans.first { throw error }
             }
+            await worker.releaseModel()
+        }
+        try Task.checkCancellation()
+        // Compare preparation independently from device selection. Alternate
+        // order, use identical checkpoints, and keep an already warm worker.
+        if let reference, let plan = profile.winner(among: plans, sustained: true),
+           ProcessInfo.processInfo.systemUptime + 10 < deadline {
+            let worker = FileTranscriber(reusesModels: true)
+            var serial = [Double](), overlapped = [Double]()
+            var equal = true
+            do {
+                for trial in 0...6 {
+                    try Task.checkCancellation()
+                    let h = await HardwareMonitor.snapshot()
+                    guard await foreground, h.active, !h.constrained else { throw CancellationError() }
+                    if ProcessInfo.processInfo.systemUptime >= deadline { break }
+                    let sync = [1, 4, 5].contains(trial)
+                    let url = directory.appendingPathComponent("trial-\(trial).json")
+                    let start = ProcessInfo.processInfo.systemUptime
+                    let result = try await RuntimeSelection.$calibration.withValue(plan) {
+                        try await RuntimeSelection.$serialAudio.withValue(sync) {
+                            try await worker.transcribe(fixture, model: model, checkpointURL: url) { _, _ in }
+                        }
+                    }
+                    equal = equal && equivalent(reference, result)
+                    let elapsed = ProcessInfo.processInfo.systemUptime - start
+                    if sync { serial.append(elapsed) } else if trial > 0 { overlapped.append(elapsed) }
+                }
+                profile.comparePreparation(for: plan, serial: serial, overlapped: overlapped, equivalent: equal)
+            } catch is CancellationError { throw CancellationError() }
+            catch { /* Device calibration remains valid if the preparation comparison is unavailable. */ }
             await worker.releaseModel()
         }
         try Task.checkCancellation()

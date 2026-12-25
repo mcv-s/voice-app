@@ -17,6 +17,10 @@ final class RefinementAudio: @unchecked Sendable {
     private var writeBuffer: AVAudioPCMBuffer?
     private var diskFailure: String?
     private var writtenFrames: Int64 = 0
+    private var capacityAtStart: Int64?
+    var lowSpace: Bool {
+        stateLock.withLock { capacityAtStart.map { $0 - writtenFrames * 4 < 46_400_000 } ?? false }
+    }
     var savedFrames: Int64 { stateLock.withLock { writtenFrames } }
     static let directory = FileManager.default.temporaryDirectory.appendingPathComponent("iScribrRefinement", isDirectory: true)
     func start(at destination: URL? = nil) async throws {
@@ -24,6 +28,13 @@ final class RefinementAudio: @unchecked Sendable {
             self.file = nil; self.writeBuffer = nil; self.diskFailure = nil; self.stateLock.withLock { self.writtenFrames = 0 }
             let url = destination ?? Self.directory.appendingPathComponent(UUID().uuidString + ".caf")
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let folder = url.deletingLastPathComponent()
+            if let available = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage {
+                // 64 kB/s mono Float32. Keep enough headroom for a minute of
+                // capture plus the checkpoint, final transaction and WAL.
+                if available < 4_000_000 + 8_000_000 { throw CocoaError(.fileWriteOutOfSpace) }
+                self.stateLock.withLock { self.capacityAtStart = available }
+            } else { self.stateLock.withLock { self.capacityAtStart = nil } }
             let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)!
             let file = try AVAudioFile(forWriting: url, settings: format.settings)
             #if os(iOS)

@@ -43,7 +43,11 @@ actor RecordingCheckpoint {
         let folder = Self.pages(for: Self.metadata(in: directory, id: id))
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let file = folder.appendingPathComponent(String(writes / 30) + ".json")
-        try JSONEncoder().encode(next).write(to: file, options: Self.options)
+        let payload = try JSONEncoder().encode(next)
+        try payload.write(to: file, options: Self.options)
+        if writes % 30 == 29 {
+            guard try Data(contentsOf: file) == payload else { throw CocoaError(.fileReadCorruptFile) }
+        }
         page = next
         writes += 1
     }
@@ -97,8 +101,19 @@ actor RecordingCheckpoint {
         var snapshot = recording
         snapshot.text = blocks.map(\.text).joined(separator: "\n")
         snapshot.duration = elapsed
-        snapshot.cues = blocks.map {
-            TranscriptCue(start: $0.start, end: max($0.start, min($0.end, elapsed)), text: $0.text, speaker: $0.speaker)
+        if blocks.contains(where: { $0.firstPass != nil }) {
+            snapshot.originalText = blocks.map { $0.firstPass ?? $0.text }.joined(separator: "\n")
+        }
+        snapshot.cues = blocks.flatMap { block -> [TranscriptCue] in
+            if let aligned = block.aligned, aligned.allSatisfy({ $0.end <= elapsed }) {
+                return aligned.map { cue in
+                    var tagged = cue
+                    tagged.speaker = block.speaker
+                    return tagged
+                }
+            }
+            return [TranscriptCue(start: block.start, end: max(block.start, min(block.end, elapsed)),
+                                  text: block.text, speaker: block.speaker)]
         }
         return snapshot
     }

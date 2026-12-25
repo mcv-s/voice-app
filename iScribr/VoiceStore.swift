@@ -27,9 +27,9 @@ final class RecordingMeter: ObservableObject {
 
 @MainActor
 final class LiveCaptionDisplay: ObservableObject {
-    @Published private(set) var blocks: [LiveCaptionBlock] = []
+    @Published private(set) var blocks = CaptionPages()
     private(set) var scrollVersion = 0
-    func reset() { blocks = []; scrollVersion = 0 }
+    func reset() { blocks = CaptionPages(); scrollVersion = 0 }
     func apply(_ frame: LiveCaptionSession.Frame) {
         scrollVersion = frame.scrollVersion
         blocks = frame.blocks
@@ -51,8 +51,8 @@ final class VoiceStore: ObservableObject {
     @Published var busy = false { didSet { if !busy { uploads.resumeProcessing() } } }
     @Published private(set) var paused = false
     @Published private(set) var muted = false
-    @Published var ambientListening = UserDefaults.standard.object(forKey: "ambientListening") as? Bool ?? true {
-        didSet { UserDefaults.standard.set(ambientListening, forKey: "ambientListening"); syncAudioControls() }
+    @Published var listeningProfile = ListeningProfile.saved() {
+        didSet { UserDefaults.standard.set(listeningProfile.rawValue, forKey: "listeningProfile") }
     }
     @Published var status = "Ready"
     @Published var error: String?
@@ -87,6 +87,16 @@ final class VoiceStore: ObservableObject {
     @Published private(set) var recordingAwaitingDecisionID: UUID?
     private var asksToKeepStoppedRecording = false
     @Published private(set) var activeRecordingID: UUID?
+    private var correctionModel: CaptionModel?
+    private var correctionWorker: ProgressiveRecognizer?
+
+    func releaseCorrectionResources() {
+        guard let correctionWorker, let liveSession else { return }
+        Task {
+            await liveSession.discardPendingCorrections()
+            await correctionWorker.release()
+        }
+    }
     private var sessionCaptionModel: CaptionModel = .zipformer
     private let libraryCommit = IndexedArchive<Transcript>()
     private let checkpointWriter = RecordingCheckpoint(directory: VoiceStore.directory)
@@ -294,8 +304,18 @@ final class VoiceStore: ObservableObject {
             try audio.start(bufferedCaptions: !sessionModel.isLive, audioSink: { [refinementAudio] samples in refinementAudio.enqueue(samples) })
             activeRecordingID = id
             recordings.insert(item, at: 0)
+            let preferred = UserDefaults.standard.string(forKey: "progressiveModel") ?? ""
+            var correction: LiveCaptionSession.SecondPass?
+            correctionModel = nil
+            if let model = CaptionModel(rawValue: preferred), model.supportsSecondPass, ModelCatalog.installed(model) {
+                correctionModel = model
+                let worker = ProgressiveRecognizer(model: model)
+                correctionWorker = worker
+                correction = { samples, block in try await worker.decode(samples, block: block) }
+            }
             let session = LiveCaptionSession(id: id, audio: audio, recorder: refinementAudio,
-                engine: recognizer, writer: checkpointWriter, sentenceCase: sessionModel.usesSentenceCase)
+                engine: recognizer, writer: checkpointWriter, sentenceCase: sessionModel.usesSentenceCase,
+                secondPass: correction, canRefine: { [audio] in audio.refinementAvailable })
             liveSession = session
             recordingMeter.update(level: 0, elapsed: 0, hint: "Speak or tap your microphone to test it.")
             text = ""; elapsed = 0; started = Date(); recording = true
@@ -315,7 +335,8 @@ final class VoiceStore: ObservableObject {
                     let level = max(input.level, self.recordingMeter.reading.level * 0.75)
                     let hint: String
                     if input.decibels > -50 { lastSignal = Date() }
-                    if self.paused { hint = "Paused" }
+                    if self.refinementAudio.lowSpace { hint = "Storage is low. Save this recording soon." }
+                    else if self.paused { hint = "Paused" }
                     else if self.muted { hint = "Muted" }
                     else if Date().timeIntervalSince(self.started) > 2 && input.receivedBuffers == 0 {
                         hint = "No audio arriving. Check the microphone input and permissions."
@@ -324,7 +345,7 @@ final class VoiceStore: ObservableObject {
                     } else if Date().timeIntervalSince(lastSignal) > 3 {
                         hint = "Input is quiet. Speak or tap the microphone to test it."
                     } else {
-                        hint = "Microphone active"
+                        hint = input.inputName
                     }
                     self.recordingMeter.update(level: level, elapsed: self.elapsed, hint: hint)
                     try? await Task.sleep(nanoseconds: 100_000_000)
@@ -383,6 +404,7 @@ final class VoiceStore: ObservableObject {
             if let failure, audioFailure == nil { error = failure }
         }
         liveSession = nil
+        correctionWorker = nil
         var saved = false
         if audioFailure == nil, closedAudio != nil, let id = savedID,
            let item = recordings.first(where: { $0.id == id }), let name = item.audioFile {
@@ -401,6 +423,7 @@ final class VoiceStore: ObservableObject {
             } catch { self.error = "Recording is still in local recovery. " + error.localizedDescription }
         }
         activeRecordingID = nil
+        correctionModel = nil
         if saved, let item = recordings.first(where: { $0.id == savedID }) {
             cloudSync.committed(item)
         }
@@ -428,6 +451,7 @@ final class VoiceStore: ObservableObject {
     private func updateRecordingSnapshot(_ snapshot: Transcript) {
         guard let index = recordings.firstIndex(where: { $0.id == snapshot.id }) else { return }
         var recording = recordings[index]
+        recording.originalText = snapshot.originalText
         recording.text = snapshot.text
         recording.duration = snapshot.duration
         recording.cues = snapshot.cues
@@ -522,7 +546,7 @@ final class VoiceStore: ObservableObject {
         return AppLayout.isDesktop || model.isFileOnly ? UploadPreferences.model == model : recordingModel == model
     }
     func modelInUse(_ model: CaptionModel) -> Bool {
-        uploads.activeModel == model || (activeRecordingID != nil && (model == sessionCaptionModel || model == .speakers)) ||
+        uploads.activeModel == model || (activeRecordingID != nil && (model == sessionCaptionModel || model == correctionModel || model == .speakers)) ||
         (refiningID != nil && (model == sessionRefinementModel || model == .speakers)) || (generatingNotesID != nil && model == activeNotesModel)
     }
     func selectModel(_ model: CaptionModel) {
@@ -654,16 +678,18 @@ final class VoiceStore: ObservableObject {
         }
         return true
     }
-    private func syncAudioControls() { audio.setControls(paused: paused, muted: muted, ambient: ambientListening) }
+    private func syncAudioControls() { audio.setControls(paused: paused, muted: muted, profile: listeningProfile) }
     func togglePause() {
         guard recording else { return }
         paused.toggle(); syncAudioControls()
-        if paused { flushRecordingProgress() }; status = paused ? "Paused" : muted ? "Muted" : "Listening"
+        if paused { flushRecordingProgress(); if let liveSession { Task { await liveSession.discardPendingCorrections() } } }; status = paused ? "Paused" : muted ? "Muted" : "Listening"
         liveActivity.update(paused: paused, muted: muted, elapsed: elapsed)
     }
     func toggleMute() {
         guard recording else { return }
-        muted.toggle(); syncAudioControls(); status = paused ? "Paused" : muted ? "Muted" : "Listening"
+        muted.toggle(); syncAudioControls()
+        if muted, let liveSession { Task { await liveSession.discardPendingCorrections() } }
+        status = paused ? "Paused" : muted ? "Muted" : "Listening"
         liveActivity.update(paused: paused, muted: muted, elapsed: elapsed)
     }
     func stop(reason: String = "Stop button", askToKeep: Bool = false) {
@@ -853,7 +879,7 @@ final class VoiceStore: ObservableObject {
             UserDefaults.standard.set(36.0, forKey: "captionSize")
             UserDefaults.standard.set("system", forKey: "appearanceMode")
             UserDefaults.standard.set(true, forKey: "bottomNavigation")
-            selectedModel = .fastConformer; ambientListening = true
+            selectedModel = .fastConformer; listeningProfile = .automatic
             notesAISettings.enabled = false; notesAISettings.selectedModel = .notesAI; recordings = []; deletedRecordings = []; attemptedNotes = []
             text = ""; captionDisplay.reset(); captionsSkipped = false
             elapsed = 0; recordingMeter.update(level: 0, elapsed: 0, hint: RecordingMeter.Reading().hint)

@@ -99,6 +99,19 @@ struct RecoveryInterval: Sendable {
 }
 
 struct Calibration: Codable, Sendable {
+    private var serialPlans: [String: Bool]?
+
+    mutating func comparePreparation(for plan: ExecutionPlan, serial: [Double], overlapped: [Double],
+                                     equivalent: Bool) {
+        guard serial.count == 3, overlapped.count == 3,
+              (serial + overlapped).allSatisfy({ $0.isFinite && $0 > 0 }) else { return }
+        if serialPlans == nil { serialPlans = [:] }
+        let id = key(plan)
+        serialPlans?[id] = !equivalent || serial.sorted()[1] < overlapped.sorted()[1] * 0.90
+    }
+
+    func prefersSerial(_ plan: ExecutionPlan) -> Bool { serialPlans?[key(plan)] ?? false }
+
     private(set) var timings: [String: [Double]] = [:]
     private(set) var cold: [String: Double]? = nil
     mutating func recordCold(_ seconds: Double, for plan: ExecutionPlan) {

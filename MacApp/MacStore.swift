@@ -167,11 +167,13 @@ final class MacStore: ObservableObject {
         for url in urls {
             if let watch, let existing = (uploads + deleted.flatMap { $0 }).first(where: { $0.watch?.folderID == watch.folderID && $0.watch?.filename == watch.filename && $0.watch?.fingerprint == watch.fingerprint }) { ids.append(existing.id); continue }
             do {
+                let candidates = uploads.reversed().map(\.job).filter { $0.name == url.lastPathComponent && $0.file == URL(fileURLWithPath: $0.file).lastPathComponent }
+                    .prefix(8).map { Self.directory.appendingPathComponent($0.file) }
                 let job = try await Task.detached(priority: .userInitiated) {
                     let access = url.startAccessingSecurityScopedResource(); defer { if access { url.stopAccessingSecurityScopedResource() } }
                     let id = UUID(), ext = url.pathExtension.isEmpty ? "bin" : url.pathExtension
                     let file = id.uuidString + "." + ext
-                    try FileManager.default.copyItem(at: url, to: Self.directory.appendingPathComponent(file))
+                    try MediaImport.copy(url, to: Self.directory.appendingPathComponent(file), candidates: candidates)
                     return UploadJob(id: id, name: url.lastPathComponent, file: file, model: model, status: enqueue ? .queued : .ready)
                 }.value
                 uploads.append(MacUpload(job: job, watch: watch))

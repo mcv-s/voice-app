@@ -1,6 +1,6 @@
 import Foundation
 
-/// Build with -O -D ARCHIVE_TESTS, IndexedArchive.swift and ArchiveCommit.swift.
+/// Run the optimized benchmark with scripts/test-store.sh --measure.
 private struct Entry: LibraryRow {
     let id: UUID
     var searchableText: String
