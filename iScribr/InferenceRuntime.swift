@@ -53,7 +53,7 @@ enum HardwareMonitor {
         return ResourceSnapshot(cores: process.activeProcessorCount, desktop: desktop,
             active: active, metal: metal, neural: neural, lowPower: process.isLowPowerModeEnabled,
             hot: process.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue,
-            critical: process.thermalState == .critical, memoryPressure: (available ?? .max) < 192_000_000,
+            critical: process.thermalState == .critical, memoryPressure: WorkloadBudget.memoryPressure || (available ?? .max) < 192_000_000,
             availableBytes: available)
     }
 }
@@ -102,18 +102,18 @@ enum RuntimeSelection {
         try await awaitBatchCapacity()
         try checkPermit()
         guard let plan, mode == .automatic else { return }
-        let process = ProcessInfo.processInfo
-        if calibration != nil && (permit?.invalid == true || process.thermalState.rawValue >= 2 || process.isLowPowerModeEnabled) {
+        let restricted = permit?.invalid == true || WorkloadBudget.constrained
+        if calibration != nil && restricted {
             throw CancellationError()
         }
-        if plan.threads > 2 && (permit?.invalid == true || process.thermalState.rawValue >= 2 || process.isLowPowerModeEnabled) {
+        if plan.threads > 2 && restricted {
             throw RetryOnCPU()
         }
     }
 
     static func checkPermit() throws {
         guard let device = plan?.device, device == .metal || device == .coreMLProvider || device == .all || device == .gpuAndCPU else { return }
-        if permit?.invalid == true || ProcessInfo.processInfo.thermalState.rawValue >= 2 || ProcessInfo.processInfo.isLowPowerModeEnabled {
+        if permit?.invalid == true || WorkloadBudget.constrained {
             throw RetryOnCPU()
         }
     }
@@ -129,7 +129,7 @@ enum RuntimeSelection {
         let p = ProcessInfo.processInfo
         let snapshot = ResourceSnapshot(cores: p.activeProcessorCount, desktop: mac, active: mac,
             metal: HardwareMonitor.metal, neural: false, lowPower: p.isLowPowerModeEnabled,
-            hot: p.thermalState.rawValue >= 2, critical: p.thermalState == .critical)
+            hot: p.thermalState.rawValue >= 2, critical: p.thermalState == .critical, memoryPressure: WorkloadBudget.memoryPressure)
         return InferencePolicy.candidates(runtime, work: work, on: snapshot, mode: mode)[0]
     }
 
@@ -163,6 +163,7 @@ actor InferenceCoordinator {
     }
     func invalidate(_ model: CaptionModel) {
         let tag = prefix(model)
+        beforeCalibration = beforeCalibration.filter { !$0.key.hasPrefix(tag) }
         rejected = rejected.filter { !$0.hasPrefix(tag) }
         loadProfiles()
         profiles = profiles?.filter { !$0.key.hasPrefix(tag) }
@@ -171,8 +172,10 @@ actor InferenceCoordinator {
     func reset() {
         profiles = [:]
         rejected.removeAll()
+        beforeCalibration.removeAll()
         try? FileManager.default.removeItem(at: url)
     }
+    private var beforeCalibration = [String: Calibration]()
     private var profiles: [String: Calibration]?
     private let url = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("inference-profiles-v1.json")
@@ -212,7 +215,14 @@ actor InferenceCoordinator {
     func observe(_ model: CaptionModel, plan: ExecutionPlan, hardware: ResourceSnapshot, elapsed: Double, audio: Double) {
         guard RuntimeSelection.mode == .automatic, audio >= 60, hardware.active, !hardware.constrained else { return }
         let id = key(model, hardware)
-        guard var p = profiles?[id], !rejected.contains(id) else { return }
+        guard !rejected.contains(id) else { return }
+        guard var p = profiles?[id] else {
+            // A long initial batch can finish before the first idle calibration.
+            // Keep its baseline costs without marking these options as calibrated.
+            if beforeCalibration.count >= 64 && beforeCalibration[id] == nil { beforeCalibration.removeAll() }
+            beforeCalibration[id, default: Calibration()].observe(plan, elapsed: elapsed, audio: audio)
+            return
+        }
         p.observe(plan, elapsed: elapsed, audio: audio)
         profiles?[id] = p
         try? writeProfiles()
@@ -239,7 +249,11 @@ actor InferenceCoordinator {
         _ = select(model, on: h)
         if (profiles?.count ?? 0) >= 64 { profiles = [:] }
         let id = key(model, h)
-        profiles?[id] = profile
+        var measured = profile
+        if let initial = beforeCalibration.removeValue(forKey: id), !rejected.contains(id) {
+            measured.useObservations(from: initial)
+        }
+        profiles?[id] = measured
         try writeProfiles()
     }
 

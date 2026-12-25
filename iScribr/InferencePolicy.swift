@@ -126,6 +126,10 @@ struct Calibration: Codable, Sendable {
         sustainedCosts?[k] = Array((samples + [elapsed / audio]).suffix(7))
     }
 
+    mutating func useObservations(from earlier: Calibration) {
+        sustainedCosts = earlier.sustainedCosts
+    }
+
     func winner(among plans: [ExecutionPlan], sustained: Bool = false) -> ExecutionPlan? {
         guard let first = plans.first else { return nil }
         func median(_ plan: ExecutionPlan) -> Double? {
@@ -154,13 +158,43 @@ struct Calibration: Codable, Sendable {
     }
 }
 
+#if os(macOS)
+/// One process-wide source. Native callbacks and task boundaries sample the
+/// same flag, without estimating memory from a Mac's installed RAM.
+private final class MacMemoryPressure: @unchecked Sendable {
+    static let shared = MacMemoryPressure()
+    private let lock = NSLock()
+    private var pressured = false
+    private let source = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical],
+                                                                queue: .global(qos: .utility))
+    var active: Bool { lock.withLock { pressured } }
+
+    private init() {
+        source.setEventHandler { [weak self] in
+            guard let self else { return }
+            let level = self.source.data
+            self.lock.withLock { self.pressured = !level.intersection([.warning, .critical]).isEmpty }
+        }
+        source.resume()
+    }
+}
+#endif
+
 /// Scale only independent file windows. Keep alignment overlap and model
 /// context limits unchanged. Shorter windows limit work lost on interruption.
 enum WorkloadBudget {
+    static var memoryPressure: Bool {
+        #if os(macOS)
+        return MacMemoryPressure.shared.active
+        #else
+        return false
+        #endif
+    }
+
     static var constrained: Bool {
         #if os(iOS) || os(macOS)
         let p = ProcessInfo.processInfo
-        return p.isLowPowerModeEnabled || p.thermalState.rawValue >= 2
+        return memoryPressure || p.isLowPowerModeEnabled || p.thermalState.rawValue >= 2
         #else
         return false
         #endif

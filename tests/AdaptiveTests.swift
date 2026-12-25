@@ -302,8 +302,10 @@ struct AdaptiveTests {
         profile.recordCold(5, for: candidates[1])
         precondition(profile.winner(among: candidates) == candidates[0])
         precondition(profile.winner(among: candidates, sustained: true) == candidates[1])
+        var preflight = Calibration()
+        for _ in 1...3 { preflight.observe(candidates[0], elapsed: 8, audio: 60) }
+        profile.useObservations(from: preflight)
         for _ in 1...3 {
-            profile.observe(candidates[0], elapsed: 8, audio: 60)
             profile.observe(candidates[1], elapsed: 10, audio: 60)
         }
         precondition(profile.winner(among: candidates, sustained: true) == candidates[0])
