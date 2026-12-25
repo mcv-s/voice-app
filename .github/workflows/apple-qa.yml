@@ -66,12 +66,27 @@ jobs:
           xcodebuild -quiet -project iScribrMac.xcodeproj -scheme iScribrMac \
             -configuration Debug -destination 'generic/platform=macOS' \
             -derivedDataPath build/mac ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO build
+      - name: Restore compiled llama framework
+        if: matrix.platform == 'iOS'
+        id: llama
+        uses: actions/cache/restore@v4
+        with:
+          path: Frameworks/llama.xcframework
+          key: llama-xcode26.3-${{ runner.arch }}-${{ hashFiles('scripts/*llama*.sh') }}
+      - name: Compile device and Simulator libraries
+        if: matrix.platform == 'iOS' && steps.llama.outputs.cache-hit != 'true'
+        run: bash scripts/setup-llama.sh
+      - name: Cache compiled llama framework
+        if: matrix.platform == 'iOS' && steps.llama.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: Frameworks/llama.xcframework
+          key: ${{ steps.llama.outputs.cache-primary-key }}
       - name: Prepare iOS frameworks
         id: ios
         if: matrix.platform == 'iOS'
         run: |
           bash scripts/setup-sherpa.sh
-          bash scripts/setup-llama.sh
           python3 scripts/prepare-framework-privacy.py
       - name: Build for iPhone
         if: matrix.platform == 'iOS'
