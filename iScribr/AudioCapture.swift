@@ -218,7 +218,10 @@ final class AudioCapture: @unchecked Sendable {
         }
         lock.lock(); heldPeak = muted ? 0 : max(heldPeak, peak); receivedBuffers += 1; lock.unlock()
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * 16000 / buffer.format.sampleRate + 32)
-        guard let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return }
+        guard let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else {
+            lock.withLock { captureError = "Not enough memory to continue recording." }
+            return
+        }
         var supplied = false
         var error: NSError?
         converter.convert(to: output, error: &error) { _, status in
@@ -226,10 +229,12 @@ final class AudioCapture: @unchecked Sendable {
             supplied = true; status.pointee = .haveData; return buffer
         }
         lock.lock(); defer { lock.unlock() }
+        guard !self.paused else { return }
         if let error { captureError = "Microphone audio conversion failed: \(error.localizedDescription)"; return }
         guard let channel = output.floatChannelData?[0] else { return }
-        var values = Array(UnsafeBufferPointer(start: channel, count: Int(output.frameLength)))
-        if muted { values = [Float](repeating: 0, count: values.count) }
+        let count = Int(output.frameLength)
+        let values = muted || self.muted ? [Float](repeating: 0, count: count) :
+            Array(UnsafeBufferPointer(start: channel, count: count))
         // Persist every frame independently, even when recognition is slow.
         guard audioSink?(values) != false else { return }
         convertedFrames += values.count

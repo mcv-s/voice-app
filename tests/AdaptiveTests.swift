@@ -292,6 +292,7 @@ struct AdaptiveTests {
             TranscriptWord(start: 1, end: 1.4, text: "My"), TranscriptWord(start: 1.4, end: 2, text: "first"),
             TranscriptWord(start: 2, end: 3, text: "words.")])
         precondition(!corrected.refine(phrase, with: []))
+        precondition(!corrected.refine(phrase, with: [TranscriptCue(start: 1, end: 3, text: "An alien planet")]))
         precondition(!corrected.refine(phrase, with: [TranscriptCue(start: 0, end: 3, text: fixed.text)]))
         _ = corrected.update([RecognitionLine(id: "stable", text: phrase.text, start: 1, end: 3, complete: true, speaker: 3)], sentenceCase: false)
         precondition(corrected.refine(phrase, with: [fixed]))

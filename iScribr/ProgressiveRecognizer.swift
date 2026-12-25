@@ -15,7 +15,7 @@ actor ProgressiveRecognizer {
 
     func decode(_ samples: [Float], block: LiveCaptionBlock) async throws -> [TranscriptCue] {
         let hardware = await HardwareMonitor.snapshot()
-        guard hardware.active, !hardware.constrained, hardware.cores >= 4,
+        guard hardware.active, !hardware.constrained, hardware.cores >= (hardware.desktop ? 3 : 4),
               InferencePolicy.admits(bytes: offline == nil && aligner == nil ? workingSet : 192_000_000,
                                      available: hardware.availableBytes) else {
             offline = nil

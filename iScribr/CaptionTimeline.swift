@@ -55,6 +55,14 @@ struct CaptionTimeline {
         let aligned = !cues.isEmpty && cues.allSatisfy { $0.words?.isEmpty == false }
         guard !text.isEmpty, text != original.text || aligned,
               text.count * 2 >= original.text.count, text.count <= max(24, original.text.count * 2) else { return false }
+        // Avoid replacing a phrase with unrelated speech, including a second
+        // model that does not support the spoken language. Bound work linearly.
+        func pairs(_ value: String) -> Set<String> {
+            let letters = value.lowercased().filter { $0.isLetter || $0.isNumber }
+            return Set(zip(letters, letters.dropFirst()).map { String([$0.0, $0.1]) })
+        }
+        let before = pairs(original.text), after = pairs(text)
+        if before.count >= 4 && before.intersection(after).count * 3 < before.count { return false }
         blocks[i].firstPass = original.text
         blocks[i].text = text
         if aligned { blocks[i].aligned = cues }

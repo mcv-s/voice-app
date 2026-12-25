@@ -392,7 +392,7 @@ actor FileTranscriber {
         var prepared = false
         // For a fresh stream the independent producer is already decoding media.
         // Use its first window to warm the recognizer, never start a second model.
-        if audio.provisional && RuntimeSelection.calibration == nil && !WorkloadBudget.constrained {
+        if audio.provisional && !WorkloadBudget.constrained {
             try await decoder.prepareBuffered(model: model)
             prepared = true
         }

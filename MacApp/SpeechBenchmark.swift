@@ -52,6 +52,8 @@ enum SpeechBenchmark {
                     let streaming = model.spec?.family == "cachedRNNT"
                     let started = process.systemUptime
                     try await engine.start(model: model, incremental: streaming)
+                    let startup = process.systemUptime - started
+                    var inputSeconds: Double?
                     var finalized: [RecognitionLine] = []
                     var firstPartial: Double?
                     guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 4096) else {
@@ -60,14 +62,19 @@ enum SpeechBenchmark {
                     while file.framePosition < file.length {
                         let samples = try FileTranscriber.read(file, into: buffer, count: min(4096, file.length - file.framePosition))
                         let batch = try await engine.accept(samples)
-                        if firstPartial == nil && !batch.lines.isEmpty { firstPartial = process.systemUptime - started }
+                        if firstPartial == nil && !batch.lines.isEmpty {
+                            firstPartial = process.systemUptime - started
+                            inputSeconds = Double(file.framePosition) / file.processingFormat.sampleRate
+                        }
                         if streaming { finalized.append(contentsOf: batch.lines.filter(\.complete)) }
                     }
                     let live = try await engine.accept([], final: true)
                     finalized += live.lines
                     let error = wordError(finalized.map(\.text).joined(separator: " "), repeats: 1)
-                    let ok = error < 0.35 && !finalized.isEmpty
-                    records.append(["model": String(id), "trial": "stream", "first_text": firstPartial ?? -1, "elapsed": process.systemUptime - started, "word_error_rate": error, "pass": ok])
+                    let ok = error < 0.35 && !finalized.isEmpty && (!streaming || firstPartial != nil)
+                    records.append(["model": String(id), "trial": "stream", "startup": startup,
+                                    "first_text": firstPartial ?? -1, "audio_at_first_text": inputSeconds ?? -1,
+                                    "time_after_startup": firstPartial.map { $0 - startup } ?? -1, "elapsed": process.systemUptime - started, "word_error_rate": error, "pass": ok])
                     passed = passed && ok
                     if streaming && ModelCatalog.installed(.graniteTurbo) {
                         // Keep the live model resident while checking the actual corrected phrase windows.
