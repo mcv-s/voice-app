@@ -680,7 +680,6 @@ private struct SettingsForm: View {
                     Label("Manage Data · " + ByteCountFormatter.string(fromByteCount: library.downloadedBytes, countStyle: .decimal), systemImage: "internaldrive")
                 }
             }
-            Section { ProfanityFilterSetting() }
             ICloudSyncSection(sync: store.cloudSync)
             Section {
                 NavigationLink { PrivacyAndLicensesPage() } label: { Label("Privacy & licenses", systemImage: "hand.raised") }

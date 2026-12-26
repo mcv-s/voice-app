@@ -1120,7 +1120,7 @@ struct ModelGroups {
     let downloaded: [CaptionModel]
     let available: [CaptionModel]
 
-    init(_ models: [CaptionModel], sort: ModelLibrarySort? = nil, selected: (CaptionModel) -> Bool) {
+    init(_ models: [CaptionModel], sort: ModelLibrarySort? = nil, selection: CaptionModel?) {
         let sorted = sort?.ordered(models) ?? models.sorted { lhs, rhs in
             let left = lhs.referenceWER ?? .infinity
             let right = rhs.referenceWER ?? .infinity
@@ -1131,7 +1131,7 @@ struct ModelGroups {
         var missing: [CaptionModel] = []
         for model in sorted {
             if !ModelCatalog.installed(model) { missing.append(model) }
-            else if selected(model) { active.append(model) }
+            else if model == selection { active.append(model) }
             else { saved.append(model) }
         }
         using = active

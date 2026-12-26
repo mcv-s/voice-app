@@ -25,8 +25,8 @@ private struct MacGeneralSettings: View {
                     ForEach(CaptionModel.allCases.filter { $0.canTranscribeFiles && !CaptionModel.recommendedForFiles.contains($0) }) { Text($0.title).tag($0.id) }
                 }
                 Text("Used for new imports. Models download when first needed; transcription runs locally.").font(.callout).foregroundStyle(.secondary)
+                ProfanityFilterSetting()
             }
-            Section { ProfanityFilterSetting() }
             Section("Queue") {
                 LabeledContent("Processing", value: store.paused ? "Paused after current file" : "Automatic")
                 Button(store.paused ? "Resume Queue" : "Pause After Current File") { store.togglePause() }
@@ -72,7 +72,7 @@ struct MacModelsView: View {
             }
             if purpose != .titlesAndSummaries { Section { ModelRatingsBanner() } }
             ModelLibraryRows(models: models, sort: purpose == .titlesAndSummaries ? nil : sort,
-                             selected: { purpose != .titlesAndSummaries && $0 == current }, row: row)
+                             selection: purpose == .titlesAndSummaries ? nil : current, row: row)
             if purpose == .library {
                 Section {
                     NavigationLink {

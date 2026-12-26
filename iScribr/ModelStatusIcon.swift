@@ -114,6 +114,7 @@ struct ModelAction: View {
     var available = true
     var installed: Bool? = nil
     var selectsMissingModel = false
+    var useLabel = "Use model"
     let action: () -> Void
 
     var body: some View {
@@ -128,7 +129,7 @@ struct ModelAction: View {
             }
             .buttonStyle(.borderless)
             .disabled(!available || !model.isSupported || library.isPending(model))
-            .accessibilityLabel(selected ? "Selected model" : (installed ?? ModelCatalog.installed(model)) || selectsMissingModel ? "Use model" : "Download model")
+            .accessibilityLabel(selected ? "Selected model" : (installed ?? ModelCatalog.installed(model)) || selectsMissingModel ? useLabel : "Download model")
             Text(model.sizeLabel).font(.caption2).foregroundStyle(.secondary)
         }.frame(width: 56)
     }
@@ -163,11 +164,11 @@ struct ModelRatingsBanner: View {
 struct ModelLibraryRows<Row: View>: View {
     let models: [CaptionModel]
     let sort: ModelLibrarySort?
-    let selected: (CaptionModel) -> Bool
+    let selection: CaptionModel?
     @ViewBuilder let row: (CaptionModel) -> Row
 
     var body: some View {
-        let groups = ModelGroups(models, sort: sort, selected: selected)
+        let groups = ModelGroups(models, sort: sort, selection: selection)
         if !groups.using.isEmpty { Section("Using") { ForEach(groups.using, content: row) } }
         if !groups.downloaded.isEmpty { Section("Downloaded") { ForEach(groups.downloaded, content: row) } }
         if !groups.available.isEmpty { Section("Not downloaded") { ForEach(groups.available, content: row) } }

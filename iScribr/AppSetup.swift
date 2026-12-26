@@ -43,6 +43,7 @@ private struct TranscriptionOptions: View {
                     }
                 }
             } footer: { Text("Speaker detection works with Moonshine models. Changes apply to the next recording.") }
+            Section { ProfanityFilterSetting() }
         }.scrollContentBackground(.hidden).background(VoiceTheme.background).desktopReadingWidth(820).appPageTitle("Transcription settings")
             .alert("Model download", isPresented: Binding(get: { library.issue != nil }, set: { if !$0 { library.issue = nil } })) { Button("OK") { library.issue = nil } } message: { Text(library.issue ?? "") }
     }
@@ -62,7 +63,7 @@ struct ManageDataPage: View {
                         HStack {
                             VStack(alignment: .leading, spacing: 5) { Text(model.title); Text(model.sizeLabel).font(.caption).foregroundColor(.secondary) }
                             Spacer()
-                            if store.isSelected(model) { Image(systemName: "checkmark.circle.fill").foregroundColor(VoiceTheme.accent) }
+                            if store.currentSpeechModel == model { Image(systemName: "checkmark.circle.fill").foregroundColor(VoiceTheme.accent) }
                         }
                     }.swipeActions { Button(role: .destructive) { store.removeModel(model) } label: { Label("Remove download", systemImage: "trash").foregroundColor(.red) }.tint(.red) }
                 }

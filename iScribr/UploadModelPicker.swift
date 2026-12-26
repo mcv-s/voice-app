@@ -11,7 +11,7 @@ struct UploadModelPicker: View {
     }
 
     var body: some View {
-        let groups = ModelGroups(CaptionModel.speechModels.filter(\.canTranscribeFiles)) { $0 == selection }
+        let groups = ModelGroups(CaptionModel.speechModels.filter(\.canTranscribeFiles), selection: selection)
         List {
             if recordingAction != nil {
                 Section { Text("Choose a model to transcribe the saved audio again. The original transcript is kept.").font(.footnote).foregroundStyle(.secondary) }

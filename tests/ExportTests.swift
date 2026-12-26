@@ -11,7 +11,8 @@ struct ExportTests {
         let defaults = UserDefaults.standard
         let previous = defaults.object(forKey: ProfanityFilter.key)
         defer { defaults.set(previous, forKey: ProfanityFilter.key) }
-        defaults.set(true, forKey: ProfanityFilter.key)
+        defaults.removeObject(forKey: ProfanityFilter.key)
+        precondition(ProfanityFilter.apply(input) == masked)
         let cue = TranscriptCue(start: 1.25, end: 3.4, text: "Bollocks!", speaker: 1,
                                 words: [TranscriptWord(start: 1.25, end: 3.4, text: "Bollocks!", confidence: 0.86)])
         let source = Transcript(text: cue.text, originalText: "Damn", generatedTitle: "Shit", summary: "Bloody hell", cues: [cue], duration: 4)

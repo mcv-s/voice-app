@@ -69,16 +69,32 @@ extension VoiceStore {
             else { UserDefaults.standard.removeObject(forKey: "uploadModel") }
             let previousRecordingModel = selectedModel
             selectModel(.apple)
-            let groups = ModelGroups(CaptionModel.speechModels, selected: isSelected)
+            let groups = ModelGroups(CaptionModel.speechModels, selection: currentSpeechModel)
             report["models_page_selects_live_recording_model"] = recordingModel == .apple && groups.using == [.apple]
             selectModel(.fastConformer)
-            let downloadedGroups = ModelGroups(CaptionModel.speechModels, sort: .speed, selected: isSelected)
+            let downloadedGroups = ModelGroups(CaptionModel.speechModels, sort: .speed, selection: currentSpeechModel)
             report["downloaded_model_becomes_live_selection"] = recordingModel == .fastConformer && downloadedGroups.using == [.fastConformer] && downloadedGroups.downloaded.contains(.apple)
+            let fileOnly = CaptionModel.linked(UUID())
+            let fileOnlyFolder = ModelCatalog.directory(fileOnly)
+            try FileManager.default.createDirectory(at: fileOnlyFolder, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: fileOnlyFolder) }
+            let fixture = ModelSpec(id: fileOnly.id, title: "File selection fixture", family: "crispasr", live: false,
+                                    detail: "", featureDim: 0, arch: nil, source: source, license: "",
+                                    files: [], neuralEngineFiles: nil)
+            try JSONEncoder().encode(fixture).write(to: fileOnlyFolder.appendingPathComponent("model.json"))
+            try fixture.receipt.write(to: fileOnlyFolder.appendingPathComponent("installed.txt"), atomically: true, encoding: .utf8)
+            selectModel(fileOnly)
+            let liveGroups = ModelGroups(CaptionModel.speechModels, selection: currentSpeechModel)
+            let uploadGroups = ModelGroups(CaptionModel.speechModels, selection: UploadPreferences.model)
+            report["live_and_upload_pickers_each_have_one_selection"] = liveGroups.using == [.fastConformer] &&
+                liveGroups.downloaded.contains(fileOnly) && uploadGroups.using == [fileOnly] &&
+                uploadGroups.downloaded.contains(.fastConformer)
+            UserDefaults.standard.set(savedChoice, forKey: "uploadModel")
             selectModel(.whisperTiny)
-            report["upload_oriented_model_becomes_live_selection"] = recordingModel == .whisperTiny && isSelected(.whisperTiny)
+            report["upload_oriented_model_becomes_live_selection"] = currentSpeechModel == .whisperTiny
             report["live_selection_preserves_file_default"] = UserDefaults.standard.string(forKey: "uploadModel") == savedChoice
-            let matchingGroups = ModelGroups(CaptionModel.speechModels, sort: .speed, selected: isSelected)
-            let accuracyGroups = ModelGroups(CaptionModel.speechModels, sort: .accuracy, selected: isSelected)
+            let matchingGroups = ModelGroups(CaptionModel.speechModels, sort: .speed, selection: currentSpeechModel)
+            let accuracyGroups = ModelGroups(CaptionModel.speechModels, sort: .accuracy, selection: currentSpeechModel)
             report["sort_preserves_group_membership"] = matchingGroups.using == [.whisperTiny] &&
                 matchingGroups.using == accuracyGroups.using &&
                 Set(matchingGroups.downloaded) == Set(accuracyGroups.downloaded) &&

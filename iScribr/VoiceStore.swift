@@ -599,12 +599,7 @@ final class VoiceStore: ObservableObject {
         if refiningID == id { refinementProgress = progress }
     }
 
-    func isSelected(_ model: CaptionModel) -> Bool {
-        guard ModelCatalog.installed(model) else { return false }
-        if model.isNotesAI { return notesAISettings.selectedModel == model }
-        if model == .speakers { return selectedModel.spec?.family == "moonshine" && UserDefaults.standard.bool(forKey: "betaSpeakers") }
-        return AppLayout.isDesktop || model.isFileOnly ? UploadPreferences.model == model : recordingModel == model
-    }
+    var currentSpeechModel: CaptionModel? { AppLayout.isDesktop ? UploadPreferences.model : recordingModel }
     func modelInUse(_ model: CaptionModel) -> Bool {
         uploads.activeModel == model || (activeRecordingID != nil && (model == sessionCaptionModel || model == correctionModel || model == .speakers)) ||
         (refiningID != nil && (model == sessionRefinementModel || model == .speakers)) || (generatingNotesID != nil && model == activeNotesModel)
@@ -1004,7 +999,7 @@ extension VoiceStore {
             if !ModelCatalog.installed(.whisperTiny) { await models.install(.whisperTiny) }
             guard ModelCatalog.installed(.whisperTiny) else { throw CaptionError.message(models.message) }
             selectModel(.whisperTiny)
-            report["real_download_and_selection"] = recordingModel == .whisperTiny && isSelected(.whisperTiny) &&
+            report["real_download_and_selection"] = currentSpeechModel == .whisperTiny &&
                 UserDefaults.standard.string(forKey: "uploadModel") == previousFile
             let file = try AVAudioFile(forReading: docs.appendingPathComponent("streaming-fixture.wav"))
             let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length))!
