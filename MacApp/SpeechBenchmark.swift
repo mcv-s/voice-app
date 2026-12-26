@@ -32,6 +32,58 @@ enum SpeechBenchmark {
         return Double(row.last!) / Double(reference.count)
     }
 
+    // Run in the isolated QA app, with the same task-local signal as a live recording.
+    // The watchdog must be independent of the actor blocked inside Core ML.
+    private static func testLiveLoad(_ model: CaptionModel, clip: URL, restart: Bool) async throws -> [String: Any] {
+        let trial = restart ? "live_restart" : "live_cold"
+        let label = "\(model.rawValue) \(trial)"
+        let process = ProcessInfo.processInfo
+        let file = try AVAudioFile(forReading: clip)
+        guard file.processingFormat.sampleRate == 16_000,
+              let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 1_600) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let watchdog = DispatchWorkItem {
+            FileHandle.standardError.write(Data("Timed out after 60 seconds in \(label)\n".utf8))
+            Darwin._exit(124)
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 60, execute: watchdog)
+        defer { watchdog.cancel() }
+        let engine = CaptionEngine()
+        let start = process.systemUptime
+        print(label, "loading live encoder")
+        fflush(stdout)
+        if restart { await NativeTransducer.prepareSelection(model) }
+        return try await CaptureHealth.$windowEvent.withValue({ _ in }) {
+            try await engine.start(model: model, incremental: true)
+            let startup = process.systemUptime - start
+            print(label, "ready after", startup, "s")
+            fflush(stdout)
+            var lines = [RecognitionLine]()
+            var firstText: Double?
+            var firstAudio: Double?
+            while file.framePosition < file.length {
+                let pcm = try FileTranscriber.read(file, into: buffer, count: min(1_600, file.length - file.framePosition))
+                let batch = try await engine.accept(pcm)
+                lines += batch.lines
+                if firstText == nil, batch.lines.contains(where: { $0.text.contains(where: \.isLetter) }) {
+                    firstText = process.systemUptime - start
+                    firstAudio = Double(file.framePosition) / file.processingFormat.sampleRate
+                    print(label, "first live caption", batch.lines.map(\.text).joined(separator: " "))
+                    fflush(stdout)
+                }
+            }
+            let tail = try await engine.accept([], final: true)
+            lines += tail.lines
+            await engine.cancel()
+            let error = wordError(lines.map(\.text).joined(separator: " "), repeats: 1)
+            let ok = (firstAudio ?? .infinity) <= 6.1 && (firstText ?? .infinity) < 30 && error < 0.35
+            return ["model": model.rawValue, "trial": trial, "startup": startup,
+                    "first_text": firstText ?? -1, "audio_at_first_text": firstAudio ?? -1,
+                    "elapsed": process.systemUptime - start, "word_error_rate": error, "pass": ok]
+        }
+    }
+
     static func run() async {
         let root = AppStoragePaths.directory
         let process = ProcessInfo.processInfo
@@ -45,6 +97,14 @@ enum SpeechBenchmark {
             for id in (process.environment["QA_MODELS"] ?? "zipformerKroko").split(separator: " ") {
                 guard let model = CaptionModel(rawValue: String(id)), ModelCatalog.installed(model) else {
                     throw CaptionError.message("Missing benchmark weights for \(id)")
+                }
+                if model.usesSeparateEncoder {
+                    for restart in [false, true] {
+                        let record = try await testLiveLoad(model, clip: root.appendingPathComponent("clip-1.wav"), restart: restart)
+                        records.append(record)
+                        if record["pass"] as? Bool != true { passed = false }
+                    }
+                    continue
                 }
                 if model.spec?.family == "unifiedCoreML" || model.spec?.family == "cachedRNNT" {
                     let file = try AVAudioFile(forReading: root.appendingPathComponent("clip-1.wav"))

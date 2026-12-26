@@ -29,7 +29,18 @@ jobs:
           bash scripts/setup-moonshine.sh
           bash scripts/setup-crispasr.sh
           bash scripts/setup-mac-runtimes.sh
-      - run: bash scripts/benchmark-speech.sh
+      - name: Load Phonon-2 and verify live captions
+        env:
+          QA_MODELS: phonon2
+        run: bash scripts/benchmark-speech.sh
+      - name: Load Ribbon 1 and verify live captions
+        if: ${{ !cancelled() }}
+        env:
+          QA_MODELS: ribbon1
+        run: bash scripts/benchmark-speech.sh
+      - name: Benchmark speech engines
+        if: ${{ !cancelled() }}
+        run: bash scripts/benchmark-speech.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:
