@@ -65,7 +65,7 @@ enum SpeechBenchmark {
             while file.framePosition < file.length {
                 let pcm = try FileTranscriber.read(file, into: buffer, count: min(1_600, file.length - file.framePosition))
                 let batch = try await engine.accept(pcm)
-                lines += batch.lines
+                lines += batch.lines.filter(\.complete)
                 if firstText == nil, batch.lines.contains(where: { $0.text.contains(where: \.isLetter) }) {
                     firstText = process.systemUptime - start
                     firstAudio = Double(file.framePosition) / file.processingFormat.sampleRate
@@ -74,14 +74,15 @@ enum SpeechBenchmark {
                 }
             }
             let tail = try await engine.accept([], final: true)
-            lines += tail.lines
+            lines += tail.lines.filter(\.complete)
             await engine.cancel()
             let error = wordError(lines.map(\.text).joined(separator: " "), repeats: 1)
-            let ok = (firstAudio ?? .infinity) <= 6.1 && (firstText ?? .infinity) < 30 && error < 0.35
+            let ok = (firstAudio ?? .infinity) <= (model.isLive ? 3.0 : 6.1) && (firstText ?? .infinity) < 30 && error < 0.35
             var usage = rusage()
             getrusage(RUSAGE_SELF, &usage)
             return ["model": model.rawValue, "trial": trial, "startup": startup,
                     "process_peak_bytes": usage.ru_maxrss,
+                    "audio_seconds_per_second": Double(file.length) / 16000 / max(0.000001, process.systemUptime - start - startup),
                     "first_text": firstText ?? -1, "audio_at_first_text": firstAudio ?? -1,
                     "elapsed": process.systemUptime - start, "word_error_rate": error, "pass": ok]
         }
@@ -101,11 +102,21 @@ enum SpeechBenchmark {
                 guard let model = CaptionModel(rawValue: String(id)), ModelCatalog.installed(model) else {
                     throw CaptionError.message("Missing benchmark weights for \(id)")
                 }
-                if model.usesSeparateEncoder {
+                let parakeet = model == .parakeetUnifiedNative || model == .parakeetUnifiedLive
+                if model.usesSeparateEncoder || parakeet {
                     for attempt in 1...4 {
                         let record = try await testLiveLoad(model, clip: root.appendingPathComponent("clip-1.wav"), attempt: attempt)
                         records.append(record)
                         if record["pass"] as? Bool != true { passed = false }
+                    }
+                    if parakeet {
+                        let start = process.systemUptime
+                        let result = try await FileTranscriber().transcribe(root.appendingPathComponent("clip-1.wav"), model: model) { _, _ in }
+                        let error = wordError(result.text, repeats: 1)
+                        let ok = !result.cues.isEmpty && error < 0.35
+                        records.append(["model": model.rawValue, "trial": "upload", "word_error_rate": error,
+                                        "elapsed": process.systemUptime - start, "pass": ok])
+                        passed = passed && ok
                     }
                     continue
                 }

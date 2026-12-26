@@ -34,8 +34,8 @@ actor CaptionEngine {
             try await engine.start(model: model)
         } else if model.spec?.family == "cachedRNNT" {
             recurrent = try await CachedSpeechStream(model: model, streaming: incremental)
-        } else if model.spec?.family == "unifiedCoreML" {
-            unified = try await UnifiedStream(model: model)
+        } else if model.spec?.family == "unifiedCoreML" || model == .parakeetUnifiedNative {
+            unified = try await UnifiedStream(model: model, live: incremental)
         } else if model.isLive && model.spec?.family != "crispasr" {
             let engine = StreamingRecognizer(); sherpa = engine
             try await engine.start(model: model, live: incremental)
@@ -355,24 +355,30 @@ private actor AppleCaptionEngine {
     }
 }
 
-/// 70 left, two owned and five right-context frames at 80 ms per frame.
-/// The predictor carries state only for the owned frames.
+/// Keep acoustic context between windows and advance the predictor only for new frames.
 private actor UnifiedStream {
     private let decoder: NativeTransducer
-    private var buffer = [Float](repeating: 0, count: 70 * 1280)
+    private let window: UnifiedWindow
+    private var buffer: [Float]
     private var consumed = 0
     private var received = 0
     private var start = 0
     private var current = ""
     private var committed = [RecognitionLine]()
 
-    init(model: CaptionModel) async throws {
-        decoder = try await NativeTransducer(model, streaming: true)
+    init(model: CaptionModel, live: Bool) async throws {
+        let geometry: UnifiedWindow = model == .parakeetUnifiedNative ? .parakeet : .nemotron
+        window = geometry
+        buffer = [Float](repeating: 0, count: geometry.history)
+        let engine = try await NativeTransducer(model, window: geometry)
+        if live && model.preparesLiveEncoder { try await engine.prepareLiveEncoder() }
+        decoder = engine
     }
 
-    func reset() {
+    func reset() async {
+        if received > consumed { await CaptureHealth.windowEvent?(.silence(frames: received - consumed)) }
         decoder.reset()
-        buffer = [Float](repeating: 0, count: 70 * 1280)
+        buffer = [Float](repeating: 0, count: window.history)
         consumed = 0
         received = 0
         start = 0
@@ -385,13 +391,17 @@ private actor UnifiedStream {
         received += samples.count
         buffer.append(contentsOf: samples)
         var changes: [RecognitionLine] = []
-        if final { buffer.append(contentsOf: repeatElement(0, count: 7 * 1280)) }
+        if final { buffer.append(contentsOf: repeatElement(0, count: window.padding)) }
         var head = 0
-        while buffer.count - head >= 98560 && consumed < received {
+        while buffer.count - head >= window.samples && consumed < received {
             try Task.checkCancellation()
-            current += try await decoder.decode(Array(buffer[head..<(head + 98560)]))
-            head += 2560
-            consumed = min(received, consumed + 2560)
+            await CaptureHealth.windowEvent?(.started)
+            let started = ProcessInfo.processInfo.systemUptime
+            current += try await decoder.decode(Array(buffer[head..<(head + window.samples)]))
+            head += window.step
+            let frames = min(window.step, received - consumed)
+            consumed += frames
+            await CaptureHealth.windowEvent?(.finished(frames: frames, seconds: ProcessInfo.processInfo.systemUptime - started))
             let text = current.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { continue }
             let done = (final && consumed == received) || (text.last.map { ".?!。！？".contains($0) } == true)
@@ -403,7 +413,7 @@ private actor UnifiedStream {
                 changes.append(line)
                 start = consumed
                 current = ""
-            } else if buffer.count - head < 98560 {
+            } else if buffer.count - head < window.samples {
                 changes.append(line)
             }
         }

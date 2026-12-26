@@ -293,7 +293,7 @@ final class VoiceStore: ObservableObject {
             }
         }
         let recognizer = CaptionEngine()
-        let deferred = sessionModel.usesSeparateEncoder || sessionModel.spec?.family == "crispasr"
+        let deferred = sessionModel.preparesLiveEncoder || sessionModel.spec?.family == "crispasr"
         var prepare: (@Sendable () async throws -> Void)?
         var pendingID: UUID?
         do {
@@ -319,7 +319,7 @@ final class VoiceStore: ObservableObject {
             let destination = RecordingCheckpoint.stagedAudio(in: Self.directory, named: name)
             try await refinementAudio.start(at: destination)
             paused = false; muted = false; syncAudioControls()
-            try audio.start(keepStartupAudio: sessionModel.usesSeparateEncoder, audioSink: { [refinementAudio] samples in refinementAudio.enqueue(samples) })
+            try audio.start(keepStartupAudio: sessionModel.preparesLiveEncoder, audioSink: { [refinementAudio] samples in refinementAudio.enqueue(samples) })
             let captureDelay = ProcessInfo.processInfo.systemUptime - requestedAt
             activeRecordingID = id
             recordings.insert(item, at: 0)
@@ -346,7 +346,7 @@ final class VoiceStore: ObservableObject {
             recordingMeter.update(level: 0, elapsed: 0, hint: "Speak or tap your microphone to test it.")
             text = ""; elapsed = 0; started = Date(); recording = true
             DisplaySleep.prevent(.recording, while: true)
-            status = sessionModel.usesSeparateEncoder ? "Recording · Preparing speech encoder…" :
+            status = sessionModel.preparesLiveEncoder ? "Recording · Preparing speech encoder…" :
                 (deferred ? "Recording · Loading captions…" : "Listening")
             loop = Task { [weak self] in await self?.process(session, recognizer: recognizer) }
             await liveActivity.start(id: id)

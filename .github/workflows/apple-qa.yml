@@ -38,6 +38,15 @@ jobs:
         env:
           QA_MODELS: ribbon1
         run: bash scripts/benchmark-speech.sh
+      - name: Compare Parakeet Unified streaming and upload paths
+        if: ${{ !cancelled() }}
+        run: |
+          # Separate processes keep peak memory attributable to each implementation.
+          result=0
+          for model in parakeetUnifiedNative parakeetUnifiedLive; do
+            QA_MODELS="$model" bash scripts/benchmark-speech.sh || result=1
+          done
+          exit "$result"
       - name: Benchmark speech engines
         if: ${{ !cancelled() }}
         run: bash scripts/benchmark-speech.sh

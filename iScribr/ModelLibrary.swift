@@ -83,6 +83,7 @@ struct CaptionModel: RawRepresentable, CaseIterable, Identifiable, Codable, Hash
     static let parakeet110 = Self(id: "parakeet110")
     static let parakeetUnified = Self(id: "parakeetUnified")
     static let parakeetUnifiedLive = Self(id: "parakeetUnifiedLive")
+    static let parakeetUnifiedNative = Self(id: "parakeetUnifiedNative")
     static let nemotron35Fast = Self(id: "nemotron35Fast")
     static let phonon2 = Self(id: "phonon2")
     static let ribbon1 = Self(id: "ribbon1")
@@ -119,7 +120,7 @@ struct CaptionModel: RawRepresentable, CaseIterable, Identifiable, Codable, Hash
         .zipformer, .apple, .moonshineSmall, .moonshineMedium, .moonshineTiny,
         .parakeetEOU, .zipformerKroko, .fastConformer, .fastConformerCTC, .nemotron,
         .phonon2, .ribbon1, .voxNexus, .qwenLarge, .voxtralRealtime,
-        .parakeetUnifiedLive, .nemotron35Fast, .parakeetUltra,
+        .parakeetUnifiedLive, .parakeetUnifiedNative, .nemotron35Fast, .parakeetUltra,
         .parakeet110, .parakeetUnified, .parakeetV2, .parakeetV3, .parakeetRedux, .nemotronUnified, .xasr, .trelis, .graniteTurbo, .nemotron35,
         .senseVoice, .qwen, .notesAI, .notesQwenSmall, .notesQwenLarge,
         .speakers, .whisperTiny, .whisperBase, .whisperBaseFull, .whisperSmall,
@@ -158,6 +159,7 @@ struct CaptionModel: RawRepresentable, CaseIterable, Identifiable, Codable, Hash
         return ["waveformCTC", "whisper", "offlineTransducer", "zipformerOffline", "tdtCoreML", "unifiedCoreML", "offlineCTC"].contains(family)
     }
     var usesSeparateEncoder: Bool { self == .phonon2 || self == .ribbon1 }
+    var preparesLiveEncoder: Bool { usesSeparateEncoder || self == .parakeetUnifiedNative }
     var usesCoreMLTransducer: Bool { spec?.family == "tdtCoreML" || spec?.family == "unifiedCoreML" }
     var title: String { self == .zipformer ? "Zipformer · original" : self == .apple ? "Apple Speech" : spec?.title ?? rawValue }
     var details: String { self == .apple ? "On-device only. Requires Apple's installed English language resources." : spec?.detail ?? "" }
@@ -167,7 +169,7 @@ struct CaptionModel: RawRepresentable, CaseIterable, Identifiable, Codable, Hash
             if #available(iOS 18, macOS 15, *) { return true }
             return false
         }
-        if self == .parakeetEOU || self == .nemotronUnified || self == .nemotron35 || self == .ribbon1 {
+        if self == .parakeetEOU || self == .parakeetUnifiedNative || self == .nemotronUnified || self == .nemotron35 || self == .ribbon1 {
             if #available(iOS 17, macOS 14, *) { return true }
             return false
         }
@@ -1115,7 +1117,7 @@ extension CaptionModel {
         case .parakeetEOU: return URL(string: "https://huggingface.co/nvidia/parakeet_realtime_eou_120m-v1#performance")
         case .parakeetUltra: return URL(string: "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-ultra-int8#evaluation")
         case .nemotron35Fast: return URL(string: "https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b#performance")
-        case .parakeetUnified, .parakeetUnifiedLive: return URL(string: "https://huggingface.co/nvidia/parakeet-unified-en-0.6b#asr-performance-wo-pnc")
+        case .parakeetUnified, .parakeetUnifiedLive, .parakeetUnifiedNative: return URL(string: "https://huggingface.co/nvidia/parakeet-unified-en-0.6b#asr-performance-wo-pnc")
         case .cohereTranscribe2, .cohereTranscribe2Nano:
             return URL(string: "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano#open-asr-leaderboard")
         case .phonon2: return URL(string: "https://huggingface.co/FermionResearch/Phonon-2#benchmarks")
@@ -1144,7 +1146,7 @@ extension CaptionModel {
         case .whisperTurbo: return 7.8
         case .whisperLarge: return 7.2
         case .parakeetEOU: return 9.30 // NVIDIA reference checkpoint, 160ms streaming.
-        case .parakeetUnifiedLive: return 6.29 // NVIDIA streaming, 560 ms chunk plus 560 ms right context.
+        case .parakeetUnifiedLive, .parakeetUnifiedNative: return 6.29 // NVIDIA streaming, 560 ms chunk plus 560 ms right context.
         case .parakeetUnified: return 5.91125 // NVIDIA offline scores across the eight original datasets.
         case .phonon2: return 5.21
         case .ribbon1: return 5.32

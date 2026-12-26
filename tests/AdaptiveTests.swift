@@ -190,6 +190,23 @@ struct AdaptiveTests {
     }
 
     @MainActor static func main() async throws {
+        let parakeet = UnifiedWindow.parakeet
+        precondition(parakeet.samples == 107520 && parakeet.melFrames == 673 && parakeet.step == 8960)
+        precondition(parakeet.encoderName == "encoder_streaming_70_7_7_int8")
+        let nemotron = UnifiedWindow.nemotron
+        precondition(nemotron.samples == 98560 && nemotron.melFrames == 617 && nemotron.step == 2560)
+        for window in [parakeet, nemotron] {
+            for count in [1, window.step - 1, window.step, window.step + 1, 176000] {
+                var unread = window.history + count + window.padding
+                var consumed = 0
+                while unread >= window.samples && consumed < count {
+                    unread -= window.step
+                    consumed += window.step
+                }
+                precondition(consumed >= count && consumed - count < window.step)
+            }
+        }
+        print("PASS Unified streaming windows, lookahead and final partial chunks")
         try await testEncoderLoad()
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

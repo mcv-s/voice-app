@@ -85,7 +85,7 @@ enum RuntimeSelection {
         case "whisper": return .whisper
         case "trelis": return .trelis
         case "waveformCTC": return .waveform
-        case "cachedRNNT", "parakeetEOU", "tdtCoreML", "unifiedCoreML": return .coreML
+        case "cachedRNNT", "parakeetEOU", "tdtCoreML", "unifiedCoreML", "streamingUnifiedCoreML": return .coreML
         case "crispasr": return .crisp
         case "llm": return .llama
         default: return .sherpa

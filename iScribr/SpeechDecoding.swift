@@ -1,5 +1,21 @@
 import Foundation
 
+/// Streaming attention masks are fixed at export. Only the middle frames
+/// advance the decoder. Each encoder frame covers 80 ms of 16 kHz PCM.
+struct UnifiedWindow: Sendable {
+    static let parakeet = Self(chunk: 7, right: 7)
+    static let nemotron = Self(chunk: 2, right: 5)
+    let left = 70
+    let chunk: Int
+    let right: Int
+    var history: Int { left * 1280 }
+    var step: Int { chunk * 1280 }
+    var padding: Int { (chunk + right) * 1280 }
+    var samples: Int { history + padding }
+    var melFrames: Int { samples / 160 + 1 }
+    var encoderName: String { "encoder_streaming_\(left)_\(chunk)_\(right)_int8" }
+}
+
 /// SentencePiece byte fallback, shared by waveform and streaming adapters.
 struct SpeechVocabulary: Sendable {
     private struct Manifest: Decodable {

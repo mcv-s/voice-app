@@ -94,7 +94,7 @@ for model in out:
 pinned_speech = {'parakeetUnifiedLive', 'nemotron35Fast', 'parakeetUltra',
                  'qwenLarge', 'voxtralRealtime', 'voxNexus'}
 for pinned in json.loads(catalog.read_text()):
-    if pinned['id'] in pinned_speech or pinned['family'] in ('tdtCoreML', 'unifiedCoreML', 'zipformerOffline', 'waveformCTC', 'trelis', 'cachedRNNT'):
+    if pinned['id'] in pinned_speech or pinned['family'] in ('tdtCoreML', 'unifiedCoreML', 'streamingUnifiedCoreML', 'zipformerOffline', 'waveformCTC', 'trelis', 'cachedRNNT'):
         out.append(pinned)
 (ROOT/'iScribr/ModelCatalog.json').write_text(json.dumps(out,indent=2)+'\n')
 print('Wrote',len(out),'models')

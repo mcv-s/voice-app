@@ -17,7 +17,7 @@ actor OfflineRecognizer {
     private func nativeEngine(for model: CaptionModel) async throws -> NativeTransducer {
         if let native, native.model == model { return native.engine }
         native = nil
-        let engine = try await NativeTransducer(model, streaming: false)
+        let engine = try await NativeTransducer(model)
         native = (model, engine)
         return engine
     }
@@ -345,22 +345,29 @@ final class NativeTransducer {
     private let encoderURL: URL
     private var encoder: MLModel?
     private var units: MLComputeUnits?
-    private let streaming: Bool
+    private let window: UnifiedWindow?
+    private let parakeet: Bool
     private let waveform: Bool
     private var rejected = false
     private lazy var features = AudioMelSpectrogram()
 
-    init(_ model: CaptionModel, streaming: Bool) async throws {
+    private static func liveEncoderName(_ model: CaptionModel) -> String {
+        model == .parakeetUnifiedNative ? "parakeet_unified_" + UnifiedWindow.parakeet.encoderName : "Encoder"
+    }
+
+    init(_ model: CaptionModel, window: UnifiedWindow? = nil) async throws {
         guard #available(iOS 17, macOS 14, *), ModelCatalog.installed(model) else {
             throw CaptionError.message("Download the compatible speech model first.")
         }
         let root = ModelCatalog.directory(model)
         let tdt = model.spec?.family == "tdtCoreML"
         waveform = tdt
-        self.streaming = streaming
-        let name = streaming ? "nemotron_unified_encoder_streaming_70_2_5_int8" : "nemotron_unified_encoder_int8"
+        self.window = window
+        parakeet = model == .parakeetUnifiedNative
+        let prefix = parakeet ? "parakeet_unified_" : "nemotron_unified_"
+        let name = prefix + (window?.encoderName ?? "encoder_int8")
         let separate = model.usesSeparateEncoder
-        let encoderName = separate ? "Encoder" : (tdt ? "MelEncoder" : name)
+        let encoderName = model.preparesLiveEncoder ? Self.liveEncoderName(model) : (tdt ? "MelEncoder" : name)
         encoderURL = root.appendingPathComponent(encoderName + ".mlmodelc")
         let config = MLModelConfiguration()
         config.computeUnits = .cpuOnly
@@ -370,12 +377,12 @@ final class NativeTransducer {
         preprocessor = separate ? try load("Preprocessor") : nil
         let vocab = model == .ribbon1 ? "parakeet_vocab.json" : (tdt ? "parakeet_v3_vocab.json" : "vocab.json")
         tokenizer = try Tokenizer(vocabPath: root.appendingPathComponent(vocab))
-        let blank = model == .ribbon1 ? 8198 : (tdt ? 8192 : 4095)
+        let blank = parakeet ? 1024 : (model == .ribbon1 ? 8198 : (tdt ? 8192 : 4095))
         guard tokenizer.vocabulary.count == blank else {
             throw CaptionError.message("Incompatible speech vocabulary.")
         }
-        decoder = try RnntDecoder(decoderModel: load(tdt ? "Decoder" : "nemotron_unified_decoder"),
-            jointModel: load(tdt ? "JointDecisionv3" : "nemotron_unified_joint_decision_single_step"),
+        decoder = try RnntDecoder(decoderModel: load(tdt ? "Decoder" : prefix + "decoder"),
+            jointModel: load(tdt ? "JointDecisionv3" : prefix + "joint_decision_single_step"),
             blank: Int32(tokenizer.vocabulary.count), eou: -1, layers: 2, symbolLimit: 10)
     }
 
@@ -397,7 +404,7 @@ final class NativeTransducer {
             if let preprocessor { return try preprocessor.prediction(from: raw) }
             return raw
         }
-        let frames = streaming ? 617 : 1501
+        let frames = window?.melFrames ?? 1501
         let values = features.computeFlat(audio: samples)
         let n = min(frames, min(values.numFrames, samples.count / 160 + 1))
         let mel = try MLMultiArray(shape: [1, 128, NSNumber(value: frames)], dataType: .float32)
@@ -411,7 +418,9 @@ final class NativeTransducer {
             let scale = 1 / (sqrt(variance) + 1e-5)
             for frame in 0..<n { out[bin * frames + frame] = (row[base + frame] - mean) * scale }
         }
-        return try MLDictionaryFeatureProvider(dictionary: ["mel": mel, "mel_length": scalar(n), "prompt_id": scalar(127)])
+        var input = ["mel": mel, "mel_length": try scalar(n)]
+        if !parakeet { input["prompt_id"] = try scalar(127) }
+        return try MLDictionaryFeatureProvider(dictionary: input)
     }
 
     // Preload the selected encoder only. A recording takes ownership and
@@ -419,12 +428,12 @@ final class NativeTransducer {
     @MainActor private static var selection: (url: URL, load: EncoderLoad<MLModel>)?
 
     @MainActor static func prepareSelection(_ model: CaptionModel?) {
-        guard let model, model.usesSeparateEncoder, HardwareMonitor.neural,
+        guard let model, model.preparesLiveEncoder, HardwareMonitor.neural,
               !WorkloadBudget.constrained, ModelCatalog.installed(model) else {
             selection = nil
             return
         }
-        let url = ModelCatalog.directory(model).appendingPathComponent("Encoder.mlmodelc")
+        let url = ModelCatalog.directory(model).appendingPathComponent(liveEncoderName(model) + ".mlmodelc")
         guard selection?.url != url else { return }
         let load = startLoad(url: url, units: .cpuAndNeuralEngine)
         selection = (url, load)
@@ -511,11 +520,11 @@ final class NativeTransducer {
 
     func decode(_ samples: [Float]) async throws -> String {
         guard !samples.isEmpty else { return "" }
-        guard samples.count <= (streaming ? 98560 : 240000) else {
+        guard samples.count <= (window?.samples ?? 240000) else {
             throw CaptionError.message("Speech window exceeds encoder capacity.")
         }
         try Task.checkCancellation()
-        var requested = rejected ? MLComputeUnits.cpuOnly : await RuntimeSelection.coreML(streaming || liveCapture ? .live : .file)
+        var requested = rejected ? MLComputeUnits.cpuOnly : await RuntimeSelection.coreML(liveCapture || (window != nil && !parakeet) ? .live : .file)
         if let load = pendingAccelerator, requested == .cpuAndNeuralEngine {
             switch load.outcome {
             case .success(let ready):
@@ -547,13 +556,14 @@ final class NativeTransducer {
               count >= 0, count <= encoded.shape[2].intValue else {
             throw CaptionError.message("Unexpected speech encoder output.")
         }
-        let ids = try decoder.decodeWithEOU(encoderOutput: encoded, skipFrames: streaming ? 70 : 0,
-                                            validOutLen: streaming ? min(72, count) : count).tokenIds
+        let end = window.map { min($0.left + $0.chunk, count) } ?? count
+        let ids = try decoder.decodeWithEOU(encoderOutput: encoded, skipFrames: window?.left ?? 0,
+                                            validOutLen: end).tokenIds
         let speech = ids.filter { id in
             guard let token = tokenizer.rawToken(for: id) else { return false }
             return !(token.hasPrefix("<") && token.hasSuffix(">"))
         }
-        if streaming { return speech.compactMap { tokenizer.rawToken(for: $0) }.joined().replacingOccurrences(of: "▁", with: " ") }
+        if window != nil { return speech.compactMap { tokenizer.rawToken(for: $0) }.joined().replacingOccurrences(of: "▁", with: " ") }
         return tokenizer.decode(ids: speech)
     }
 }

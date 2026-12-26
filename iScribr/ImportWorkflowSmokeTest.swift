@@ -74,6 +74,11 @@ extension VoiceStore {
                 [CaptionModel.phonon2, .ribbon1].allSatisfy {
                     $0.usesCoreMLTransducer && !$0.isLive && $0.supportsSecondPass == $0.isSupported
                 }
+            let native = CaptionModel.parakeetUnifiedNative
+            report["native_parakeet_streaming"] = CaptionModel.speechModels.contains(native) &&
+                native.isLive && native.canTranscribeFiles == native.isSupported &&
+                native.personalRatingKey != CaptionModel.parakeetUnifiedLive.personalRatingKey &&
+                native.spec?.files.contains { $0.path == "parakeet_unified_encoder_streaming_70_7_7_int8.mlmodelc/weights/weight.bin" } == true
             let ultra = CaptionModel.parakeetUltra
             report["new_live_model_routes"] = streaming.allSatisfy { $0.isLive && $0.spec?.family == "transducer" } &&
                 !ultra.isLive && ultra.spec?.family == "offlineTransducer" && ultra.supportsSecondPass
