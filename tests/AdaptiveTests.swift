@@ -32,13 +32,32 @@ final class AudioCapture: @unchecked Sendable {
     }
 }
 struct RefinementAudio: Sendable { let savedFrames: Int64 }
+// Intentionally ignores cancellation, like a synchronous native inference call.
+actor StalledDecode {
+    private var blocked: CheckedContinuation<Void, Never>?
+    func wait() async { await withCheckedContinuation { blocked = $0 } }
+    func isBlocked() -> Bool { blocked != nil }
+    func release() { blocked?.resume(); blocked = nil }
+}
+
 actor CaptionEngine {
     func poll() throws -> CaptionResult? { nil }
     func skip(to: Double) throws -> CaptionResult {
         CaptionResult(lines: [RecognitionLine(id: "catchup-1", text: "…", start: to, end: to, complete: true)])
     }
-    func accept(_ samples: [Float], final: Bool = false) throws -> CaptionResult {
+    private let stall: StalledDecode?
+    init(stall: StalledDecode? = nil) { self.stall = stall }
+    func accept(_ samples: [Float], final: Bool = false) async throws -> CaptionResult {
+        if final, let stall {
+            await CaptureHealth.windowEvent?(.started)
+            await stall.wait()
+            return CaptionResult(lines: [RecognitionLine(id: "late", text: "late", start: 1, end: 2, complete: true)])
+        }
         if final { return CaptionResult(lines: []) }
+        if let event = CaptureHealth.windowEvent {
+            await event(.started)
+            await event(.finished(frames: samples.count, seconds: 0.25))
+        }
         if samples.count == 16000 {
             return CaptionResult(lines: [RecognitionLine(id: "phrase", text: "hear we go", start: 0, end: 1, complete: true)])
         }
@@ -57,6 +76,52 @@ struct FileTranscription {
 
 @main
 struct AdaptiveTests {
+    static func testBufferedStop(writer: RecordingCheckpoint) async throws {
+        var health = CaptureHealth()
+        health.buffered = true
+        for _ in 0..<60 {
+            health.record(frames: 1600, seconds: 0.00001, skipped: 0, restart: false, backlog: 0)
+        }
+        health.window(.started, now: 9)
+        precondition(health.throughput == nil && health.decodingSince == 9 && health.bufferedFrames == 96000)
+        health.window(.waiting, now: 9.5)
+        precondition(health.decodingSince == nil && health.throughput == nil && health.bufferedFrames == 96000)
+        health.window(.started, now: 10)
+        health.window(.finished(frames: 96000, seconds: 12), now: 21)
+        precondition(health.throughput == 0.5 && health.windows == 1 && health.decodingSince == nil)
+        health.record(frames: 1600, seconds: 0, skipped: 0, restart: false, backlog: 0)
+        health.window(.silence(frames: 1600), now: 22)
+        precondition(health.throughput == 0.5 && health.bufferedFrames == 0)
+
+        health.window(.finished(frames: 0, seconds: 3), now: 25)
+        precondition(health.windows == 1 && health.throughput == 0.4 && health.lastWindowSeconds == 15)
+
+        for duringLoad in [false, true] {
+            let block = StalledDecode()
+            let item = Transcript(text: "", unfinished: true, duration: 0)
+            _ = try await writer.save(item, blocks: [], elapsed: 0)
+            let session = LiveCaptionSession(id: item.id, audio: AudioCapture(phrase: true),
+                recorder: RefinementAudio(savedFrames: 32000), engine: CaptionEngine(stall: duringLoad ? nil : block),
+                writer: writer, sentenceCase: false, buffered: true,
+                prepare: { if duringLoad { await block.wait() } }, stopGrace: 30_000_000)
+            // A stalled load or final decode must not prevent the recording from saving.
+            await session.stop(atFrame: 32000)
+            let watchdog = Task { try await Task.sleep(nanoseconds: 2_000_000_000); await block.release() }
+            try await session.run()
+            watchdog.cancel()
+            let blocked = await block.isBlocked()
+            precondition(blocked)
+            let (snapshot, failure) = await session.finish(item, elapsed: 2)
+            precondition(failure == nil && snapshot.duration == 2 && snapshot.cues?.last?.gapLine != nil)
+            precondition(snapshot.cues?.last?.start == (duringLoad ? 0 : 1) && snapshot.cues?.last?.end == 2)
+            await block.release()
+            await session.finishingWorker?.value
+            let after = await session.finish(item, elapsed: 2).0
+            precondition(snapshot.text == after.text && !after.text.contains("late"))
+        }
+        print("PASS buffered decode timing, stalled load and Stop deadline, preserved audio gaps and late callback rejection")
+    }
+
     @MainActor static func main() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -269,6 +334,8 @@ struct AdaptiveTests {
         precondition(issue == nil && finished.text == restoredLive.text && restoredLive.duration == 8)
         print("PASS stalled live display, capture drain, skipped frames, last saved audio position")
 
+        try await testBufferedStop(writer: writer)
+
         let interrupted = Transcript(text: "", duration: 6)
         let interruptedBlocks = [
             LiveCaptionBlock(id: "a", text: "First\nsentence", start: 0, end: 1, complete: true, speaker: 1),
@@ -439,6 +506,22 @@ struct AdaptiveTests {
         func granite(_ snapshot: ResourceSnapshot, work: InferenceWork = .file) -> [ExecutionPlan] {
             InferencePolicy.candidates(.waveform, work: work, on: snapshot, waveformEncoder: true)
         }
+        var phone = ResourceSnapshot(cores: 6, desktop: false, active: true, metal: true, neural: true)
+        func liveThreads(_ runtime: InferenceRuntime) -> Int32 {
+            InferencePolicy.candidates(runtime, work: .live, on: phone)[0].threads
+        }
+        precondition(liveThreads(.crisp) == 4 && liveThreads(.sherpa) == 2)
+        phone.cores = 3
+        precondition(liveThreads(.crisp) == 3)
+        phone.lowPower = true
+        precondition(liveThreads(.crisp) == 2)
+        phone.lowPower = false; phone.active = false
+        precondition(liveThreads(.crisp) == 2)
+        phone.active = true; phone.hot = true
+        precondition(liveThreads(.crisp) == 2)
+        phone.critical = true
+        precondition(liveThreads(.crisp) == 1)
+        print("PASS live CrispASR four-thread selection, core count and pressure limits")
         let devices = granite(h)
         precondition(devices[0].device == .cpu && devices.filter(\.isCoreML).map(\.device) == [.neuralAndCPU, .gpuAndCPU, .all])
         precondition(plans(.waveform).allSatisfy { !$0.isCoreML })

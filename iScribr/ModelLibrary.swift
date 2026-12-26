@@ -1,4 +1,5 @@
 import Foundation
+import Compression
 import CryptoKit
 import SwiftUI
 #if os(iOS)
@@ -83,6 +84,11 @@ struct CaptionModel: RawRepresentable, CaseIterable, Identifiable, Codable, Hash
     static let parakeetUnified = Self(id: "parakeetUnified")
     static let parakeetUnifiedLive = Self(id: "parakeetUnifiedLive")
     static let nemotron35Fast = Self(id: "nemotron35Fast")
+    static let phonon2 = Self(id: "phonon2")
+    static let ribbon1 = Self(id: "ribbon1")
+    static let voxNexus = Self(id: "voxNexus")
+    static let qwenLarge = Self(id: "qwenLarge")
+    static let voxtralRealtime = Self(id: "voxtralRealtime")
     static let parakeetUltra = Self(id: "parakeetUltra")
     static let parakeetV2 = Self(id: "parakeetV2")
     static let trelis = Self(id: "trelis")
@@ -112,6 +118,7 @@ struct CaptionModel: RawRepresentable, CaseIterable, Identifiable, Codable, Hash
     private static let builtIn: [Self] = [
         .zipformer, .apple, .moonshineSmall, .moonshineMedium, .moonshineTiny,
         .parakeetEOU, .zipformerKroko, .fastConformer, .fastConformerCTC, .nemotron,
+        .phonon2, .ribbon1, .voxNexus, .qwenLarge, .voxtralRealtime,
         .parakeetUnifiedLive, .nemotron35Fast, .parakeetUltra,
         .parakeet110, .parakeetUnified, .parakeetV2, .parakeetV3, .parakeetRedux, .nemotronUnified, .xasr, .trelis, .graniteTurbo, .nemotron35,
         .senseVoice, .qwen, .notesAI, .notesQwenSmall, .notesQwenLarge,
@@ -154,7 +161,17 @@ struct CaptionModel: RawRepresentable, CaseIterable, Identifiable, Codable, Hash
     var title: String { self == .zipformer ? "Zipformer · original" : self == .apple ? "Apple Speech" : spec?.title ?? rawValue }
     var details: String { self == .apple ? "On-device only. Requires Apple's installed English language resources." : spec?.detail ?? "" }
     var isLive: Bool { self == .zipformer || self == .apple || spec?.live == true }
-    var isSupported: Bool { if self == .parakeetEOU || self == .nemotronUnified || self == .nemotron35 { if #available(iOS 17, *) { return true }; return false }; return true }
+    var isSupported: Bool {
+        if self == .phonon2 {
+            if #available(iOS 18, macOS 15, *) { return true }
+            return false
+        }
+        if self == .parakeetEOU || self == .nemotronUnified || self == .nemotron35 || self == .ribbon1 {
+            if #available(iOS 17, macOS 14, *) { return true }
+            return false
+        }
+        return true
+    }
     var usesSentenceCase: Bool { self == .zipformer || [.fastConformer, .fastConformerCTC, .nemotron, .parakeetEOU].contains(self) }
     var isNotesAI: Bool { self == .notesAI || self == .notesQwenSmall || self == .notesQwenLarge }
     var isSpeechModel: Bool { !isNotesAI && self != .speakers }
@@ -202,6 +219,17 @@ struct ModelSpec: Codable, Sendable {
     let license: String
     let files: [ModelAsset]
     let neuralEngineFiles: [ModelAsset]?
+    // Precomputed ranges in a checksum-pinned, raw DEFLATE ZIP. Never use
+    // paths or expansion sizes supplied by the downloaded archive.
+    struct Member: Codable, Sendable {
+        let path: String
+        let offset: UInt64
+        let compressed: Int
+        let size: Int
+        let checksum: String
+    }
+    var archiveMembers: [Member]?
+    var expandedBytes: Int64 { archiveMembers?.reduce(Int64(0)) { $0 + Int64($1.size) } ?? 0 }
     var bytes: Int64 { files.reduce(0) { $0 + $1.size } }
     var receipt: String { files.map { $0.path + $0.checksum }.joined(separator: "\n") }
 }
@@ -232,6 +260,12 @@ enum ModelCatalog {
         if model == .apple { return true }
         guard let spec = model.spec,
               (try? String(contentsOf: directory(model).appendingPathComponent("installed.txt"), encoding: .utf8)) == spec.receipt else { return false }
+        if let members = spec.archiveMembers {
+            return !members.isEmpty && members.allSatisfy { member in
+                let url = directory(model).appendingPathComponent(member.path)
+                return (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) == member.size
+            }
+        }
         return spec.files.allSatisfy { asset in
             let url = directory(model).appendingPathComponent(asset.path)
             let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
@@ -552,12 +586,59 @@ final class ModelLibrary: ObservableObject {
         BackgroundModelDownloads.shared.connect(self)
         #endif
     }
+    // The publisher gates the ONNX files. Accept only the user's authorized
+    // local folder. Never request, persist or forward a Hugging Face token.
+    func importVoxNexus(from folder: URL) async throws {
+        let model = CaptionModel.voxNexus
+        guard !ModelCatalog.installed(model), let spec = model.spec else { return }
+        let target = ModelCatalog.directory(model)
+        let staging = ModelCatalog.root.appendingPathComponent(".download-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: staging) }
+        let work = Task.detached(priority: .utility) {
+            let access = folder.startAccessingSecurityScopedResource()
+            defer { if access { folder.stopAccessingSecurityScopedResource() } }
+            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+            for asset in spec.files {
+                try Task.checkCancellation()
+                let source = folder.appendingPathComponent(asset.path)
+                let values = try source.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+                guard values.isRegularFile == true, values.isSymbolicLink != true, values.fileSize == Int(asset.size) else {
+                    throw CaptionError.message("Choose the matching English int8 folder. Check \(asset.path).")
+                }
+                let copy = staging.appendingPathComponent(asset.path)
+                try FileManager.default.copyItem(at: source, to: copy)
+                if asset.checksumType == "git-blob" {
+                    // The publisher lists the small token file by Git blob ID.
+                    let data = try Data(contentsOf: copy)
+                    let blob = Data("blob \(data.count)\0".utf8) + data
+                    let id = Insecure.SHA1.hash(data: blob).map { String(format: "%02x", $0) }.joined()
+                    guard id == asset.checksum else { throw CaptionError.message("Incorrect VoxNexus tokens.txt.") }
+                } else {
+                    try Self.verify(copy, asset: asset)
+                }
+            }
+            try spec.receipt.write(to: staging.appendingPathComponent("installed.txt"), atomically: true, encoding: .utf8)
+        }
+        try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+        try Task.checkCancellation()
+        guard !ModelCatalog.installed(model) else { return }
+        if FileManager.default.fileExists(atPath: target.path) { try FileManager.default.removeItem(at: target) }
+        try FileManager.default.moveItem(at: staging, to: target)
+        message = "\(model.title) ready · offline"
+        revision += 1
+    }
+
     func download(_ model: CaptionModel, completion: @escaping @MainActor () -> Void = {}) {
         enqueue(model, id: UUID()) { success in if success { completion() } }
     }
 
     private func enqueue(_ model: CaptionModel, id: UUID, completion: @escaping @MainActor (Bool) -> Void) {
         if ModelCatalog.installed(model) { completion(true); return }
+        guard model != .voxNexus else {
+            report("Import the VoxNexus int8 folder from Models before using it.")
+            completion(false)
+            return
+        }
         guard !model.isLinked else {
             report("Add the GGUF link again in Models to download this model.")
             completion(false)
@@ -656,7 +737,7 @@ final class ModelLibrary: ObservableObject {
             try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
             var excluded = staging; var values = URLResourceValues(); values.isExcludedFromBackup = true; try excluded.setResourceValues(values)
             let space = try staging.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage ?? Int64.max
-            guard space > spec.bytes + 50_000_000 else { throw CaptionError.message("Not enough free storage for this model. Remove an unused model first.") }
+            guard space > spec.bytes + spec.expandedBytes + 50_000_000 else { throw CaptionError.message("Not enough free storage for this model. Remove an unused model first.") }
             var completed: Int64 = 0
             for asset in spec.files {
                 try Task.checkCancellation()
@@ -692,6 +773,12 @@ final class ModelLibrary: ObservableObject {
                 try FileManager.default.moveItem(at: temp, to: destination)
                 completed += asset.size; progress = min(0.9999, Double(completed) / Double(max(1, spec.bytes)))
                 message = "Downloading \(model.title)…"
+            }
+            if spec.archiveMembers != nil {
+                message = "Unpacking \(model.title)…"
+                let work = Task.detached(priority: .utility) { try Self.unpackIfNeeded(spec, in: staging) }
+                try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+                try Task.checkCancellation()
             }
             try spec.receipt.write(to: staging.appendingPathComponent("installed.txt"), atomically: true, encoding: .utf8)
             let destination = ModelCatalog.directory(model)
@@ -811,10 +898,57 @@ final class ModelLibrary: ObservableObject {
     var downloadedBytes: Int64 {
         CaptionModel.allCases.reduce(Int64(0)) { total, model in
             guard let spec = model.spec, ModelCatalog.installed(model) else { return total }
-            let base = total + spec.bytes
+            let base = total + (spec.archiveMembers == nil ? spec.bytes : spec.expandedBytes)
             guard let assets = spec.neuralEngineFiles, ModelCatalog.neuralEngineInstalled(model) else { return base }
             return assets.reduce(base) { $0 + $1.size }
         }
+    }
+
+    // Both installation paths call this after verifying the complete archive,
+    // before publishing the receipt. Keep memory bounded on older phones.
+    nonisolated static func unpackIfNeeded(_ spec: ModelSpec, in folder: URL) throws {
+        guard let members = spec.archiveMembers else { return }
+        guard !members.isEmpty, spec.files.count == 1, let archive = spec.files.first else {
+            throw CaptionError.message("Invalid model archive manifest.")
+        }
+        let file = folder.appendingPathComponent(archive.path)
+        let source = try FileHandle(forReadingFrom: file)
+        defer { try? source.close() }
+        for member in members {
+            try Task.checkCancellation()
+            try source.seek(toOffset: member.offset)
+            let target = folder.appendingPathComponent(member.path)
+            try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            guard FileManager.default.createFile(atPath: target.path, contents: nil) else {
+                throw CaptionError.message("Could not create \(member.path).")
+            }
+            let output = try FileHandle(forWritingTo: target)
+            defer { try? output.close() }
+            var hash = SHA256()
+            var size = 0
+            let filter = try OutputFilter(.decompress, using: .zlib) { block in
+                guard let block else { return }
+                size += block.count
+                guard size <= member.size else { throw CaptionError.message("Invalid model file length.") }
+                hash.update(data: block)
+                try output.write(contentsOf: block)
+            }
+            var remaining = member.compressed
+            while remaining > 0 {
+                try Task.checkCancellation()
+                guard let block = try source.read(upToCount: min(remaining, 262144)), !block.isEmpty else {
+                    throw CaptionError.message("Incomplete model archive.")
+                }
+                try filter.write(block)
+                remaining -= block.count
+            }
+            try filter.finalize()
+            let digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
+            guard size == member.size, digest == member.checksum else {
+                throw CaptionError.message("Model verification failed for \(member.path).")
+            }
+        }
+        try FileManager.default.removeItem(at: file)
     }
 
     nonisolated static func verify(_ url: URL, asset: ModelAsset) throws {
@@ -966,7 +1100,7 @@ extension CaptionModel {
     static var speechModels: [Self] { allCases.filter(\.isSpeechModel) }
     static var notesModels: [Self] { allCases.filter(\.isNotesAI) }
 
-    // Reference checkpoints evaluated on the original eight English Open ASR datasets.
+    // Use the benchmark scope below when the publisher reports a different test set.
     // The app ships quantized variants, so these numbers describe the reference models.
     static let appleSpeechSource = URL(string: "https://developer.apple.com/documentation/speech")!
     static let benchmarkOverview = URL(string: "https://huggingface.co/spaces/hf-audio/open_asr_leaderboard")!
@@ -983,6 +1117,8 @@ extension CaptionModel {
         case .parakeetUnified, .parakeetUnifiedLive: return URL(string: "https://huggingface.co/nvidia/parakeet-unified-en-0.6b#asr-performance-wo-pnc")
         case .cohereTranscribe2, .cohereTranscribe2Nano:
             return URL(string: "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano#open-asr-leaderboard")
+        case .phonon2: return URL(string: "https://huggingface.co/FermionResearch/Phonon-2#benchmarks")
+        case .ribbon1, .qwenLarge, .voxNexus, .voxtralRealtime: return spec?.source
         case .qwen: return URL(string: "https://huggingface.co/Qwen/Qwen3-ASR-0.6B/commit/bda30b99af3446a954339e28465acf530464e52e")
         case .apple: return URL(string: "https://github.com/verliapp/stt-benchmark#re-scoring-inscribes-published-transcripts")
         case .nemotron: return URL(string: "https://huggingface.co/nvidia/nemotron-speech-streaming-en-0.6b#wer-for-chunk-size-of-016s")
@@ -1009,6 +1145,11 @@ extension CaptionModel {
         case .parakeetEOU: return 9.30 // NVIDIA reference checkpoint, 160ms streaming.
         case .parakeetUnifiedLive: return 6.29 // NVIDIA streaming, 560 ms chunk plus 560 ms right context.
         case .parakeetUnified: return 5.91125 // NVIDIA offline scores across the eight original datasets.
+        case .phonon2: return 5.21
+        case .ribbon1: return 5.32
+        case .qwenLarge: return 4.02
+        case .voxNexus: return 13.09
+        case .voxtralRealtime: return 9.7816666667 // Mean of the six short-form English WERs.
         case .qwen: return 6.42
         case .cohereTranscribe2: return 4.97
         case .cohereTranscribe2Nano: return 5.77
@@ -1025,6 +1166,10 @@ extension CaptionModel {
         switch self {
         case .apple, .zipformer, .zipformerKroko, .fastConformer, .fastConformerCTC, .senseVoice:
             return "LibriSpeech test-clean"
+        case .phonon2, .ribbon1: return "Open ASR English · 7 public sets"
+        case .qwenLarge: return "FLEURS English · streaming"
+        case .voxNexus: return "Open VN English · streaming"
+        case .voxtralRealtime: return "Short-form English · 6 sets, 480 ms"
         case .parakeetRedux, .parakeetUltra, .nemotron35Fast:
             return "FLEURS English"
         case .cohereTranscribe2, .cohereTranscribe2Nano:

@@ -3,10 +3,12 @@
 Usage: scripts/cache-models.py senseVoice whisperBase (or --all).
 Never bundles these downloads into the app.
 """
-import base64, concurrent.futures, hashlib, json, pathlib, sys, time, urllib.request
+import base64, concurrent.futures, hashlib, json, pathlib, sys, time, urllib.request, zipfile, shutil
 ROOT=pathlib.Path(__file__).resolve().parent.parent
 catalog=json.loads((ROOT/'iScribr/ModelCatalog.json').read_text());wanted=set(sys.argv[1:])
 models=[m for m in catalog if '--all' in wanted or m['id'] in wanted]
+if 'voxNexus' in wanted: raise SystemExit("Import the gated VoxNexus int8 folder in Models.")
+models=[m for m in models if m['id']!='voxNexus']
 if '--all' in wanted: models=[m for m in models if not m['id'].endswith('CoreML')]
 for model in models:
  if model['id'].endswith('CoreML'):
@@ -45,5 +47,15 @@ def fetch(item):
 with concurrent.futures.ThreadPoolExecutor(6) as pool:
  list(pool.map(fetch,[(m,a) for m in models for a in m['files']]))
 for m in models:
+ if 'archiveMembers' in m:
+  package=root/m['id']/m['files'][0]['path']
+  with zipfile.ZipFile(package) as z:
+   entries={f.filename.partition('/')[2]:f for f in z.infolist()}
+   for member in m['archiveMembers']:
+    dest=package.parent/member['path']
+    dest.parent.mkdir(parents=True,exist_ok=True)
+    with z.open(entries[member['path']]) as src,dest.open('wb') as out:shutil.copyfileobj(src,out)
+    if not verify(dest,dict(member,checksumType='sha256')):raise RuntimeError('Model extraction failed')
+  package.unlink()
  (root/m['id']/'installed.txt').write_text('\n'.join(a['path']+a['checksum'] for a in m['files']))
 print('Verified',len(models),'models',flush=True)

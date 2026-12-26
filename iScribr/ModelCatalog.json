@@ -1945,5 +1945,444 @@
         "checksumType": "sha256"
       }
     ]
+  },
+  {
+    "id": "phonon2",
+    "title": "Phonon-2",
+    "family": "tdtCoreML",
+    "live": false,
+    "detail": "English, compressed Core ML encoder. Requires iOS 18 or macOS 15.",
+    "featureDim": 128,
+    "source": "https://huggingface.co/FluidInference/phonon-2-coreml",
+    "license": "CC-BY-4.0",
+    "files": [
+      {
+        "role": "Decoder.mlmodelc/analytics/coremldata.bin",
+        "path": "Decoder.mlmodelc/analytics/coremldata.bin",
+        "url": "https://huggingface.co/FluidInference/phonon-2-coreml/resolve/1702fc22e76f203d5ca464cd5d3ef130a45ce2c0/Decoder.mlmodelc/analytics/coremldata.bin",
+        "size": 243,
+        "checksum": "3d1a9cd4d7b7956d20c48d9a8041717f9f02c6db72dfeda565080e1cff1db3a3",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "Decoder.mlmodelc/coremldata.bin",
+        "path": "Decoder.mlmodelc/coremldata.bin",
+        "url": "https://huggingface.co/FluidInference/phonon-2-coreml/resolve/1702fc22e76f203d5ca464cd5d3ef130a45ce2c0/Decoder.mlmodelc/coremldata.bin",
+        "size": 554,
+        "checksum": "2590e4588972f8d3d1ddb10ce603decffd2e9bb79a88c6096a58c5732f6369fd",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "Decoder.mlmodelc/model.mil",
+        "path": "Decoder.mlmodelc/model.mil",
+        "url": "https://huggingface.co/FluidInference/phonon-2-coreml/resolve/1702fc22e76f203d5ca464cd5d3ef130a45ce2c0/Decoder.mlmodelc/model.mil",
+        "size": 13110,
+        "checksum": "956f600207f88396017ca5c96cfa3acd5bfee60835a5b44b762e033a8fb28955",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "Decoder.mlmodelc/weights/weight.bin",
+        "path": "Decoder.mlmodelc/weights/weight.bin",
+        "url": "https://huggingface.co/FluidInference/phonon-2-coreml/resolve/1702fc22e76f203d5ca464cd5d3ef130a45ce2c0/Decoder.mlmodelc/weights/weight.bin",
+        "size": 23604992,
+        "checksum": "05181616ed1af70b2aad0463d08d1d73a245af4ccb6159df79994f28c135d9d6",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "Encoder.mlmodelc/analytics/coremldata.bin",
+        "path": "Encoder.mlmodelc/analytics/coremldata.bin",
+        "url": "https://huggingface.co/FluidInference/phonon-2-coreml/resolve/1702fc22e76f203d5ca464cd5d3ef130a45ce2c0/Encoder.mlmodelc/analytics/coremldata.bin",
+        "size": 243,
+        "checksum": "3d674b78b1a6916586611089d7ac80b4d20d94f691c0497f92b2a58339c5a0e2",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "Encoder.mlmodelc/coremldata.bin",
+        "path": "Encoder.mlmodelc/coremldata.bin",
+        "url": "https://huggingface.co/FluidInference/phonon-2-coreml/resolve/1702fc22e76f203d5ca464cd5d3ef130a45ce2c0/Encoder.mlmodelc/coremldata.bin",
+        "size": 500,
+        "checksum": "4b661445d3e93201e3d70d616eaa9f061117a4ee1e4a6191d18a23dc23068b84",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "Encoder.mlmodelc/model.mil",
+        "path": "Encoder.mlmodelc/model.mil",
+        "url": "https://huggingface.co/FluidInference/phonon-2-coreml/resolve/1702fc22e76f203d5ca464cd5d3ef130a45ce2c0/Encoder.mlmodelc/model.mil",
+        "size": 2734921,
+        "checksum": "b8954fb3ef2fedcb9ce01c67f0490cfd905b79862a33912dea12100cd24a5170",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "Encoder.mlmodelc/weights/weight.bin",
+        "path": "Encoder.mlmodelc/weights/weight.bin",
+        "url": "https://huggingface.co/FluidInference/phonon-2-coreml/resolve/1702fc22e76f203d5ca464cd5d3ef130a45ce2c0/Encoder.mlmodelc/weights/weight.bin",
+        "size": 338391488,
+        "checksum": "d6a51593fc07b3c81989d5f871f687e78c52998aae0b06d000faced47313edb0",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "JointDecisionv3.mlmodelc/analytics/coremldata.bin",
+        "path": "JointDecisionv3.mlmodelc/analytics/coremldata.bin",
+        "url": "https://huggingface.co/FluidInference/phonon-2-coreml/resolve/1702fc22e76f203d5ca464cd5d3ef130a45ce2c0/JointDecisionv3.mlmodelc/analytics/coremldata.bin",
+        "size": 243,
+        "checksum": "7b53f663c4400205f8bc00243076de50f95d8a1a64978dee7232eb0ddc7d683c",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "JointDecisionv3.mlmodelc/coremldata.bin",
+        "path": "JointDecisionv3.mlmodelc/coremldata.bin",
+        "url": "https://huggingface.co/FluidInference/phonon-2-coreml/resolve/1702fc22e76f203d5ca464cd5d3ef130a45ce2c0/JointDecisionv3.mlmodelc/coremldata.bin",
+        "size": 586,
+        "checksum": "8d2170f28b28466476f62484a0c8b07c2d31713ac254d1b7cf80eba8070e9554",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "JointDecisionv3.mlmodelc/model.mil",
+        "path": "JointDecisionv3.mlmodelc/model.mil",
+        "url": "https://huggingface.co/FluidInference/phonon-2-coreml/resolve/1702fc22e76f203d5ca464cd5d3ef130a45ce2c0/JointDecisionv3.mlmodelc/model.mil",
+        "size": 11777,
+        "checksum": "791b3c3cf3eb2079c84623fc880f6bba008d1366e5f8b03e9a8ed8bd4d7194a0",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "JointDecisionv3.mlmodelc/weights/weight.bin",
+        "path": "JointDecisionv3.mlmodelc/weights/weight.bin",
+        "url": "https://huggingface.co/FluidInference/phonon-2-coreml/resolve/1702fc22e76f203d5ca464cd5d3ef130a45ce2c0/JointDecisionv3.mlmodelc/weights/weight.bin",
+        "size": 12642764,
+        "checksum": "5f922e335bc57174645fd6ede581395f1ae846f7227898301b5a1a7585f4ab45",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "LICENSE",
+        "path": "LICENSE",
+        "url": "https://huggingface.co/FluidInference/phonon-2-coreml/resolve/1702fc22e76f203d5ca464cd5d3ef130a45ce2c0/LICENSE",
+        "size": 18657,
+        "checksum": "9ba9550ad48438d0836ddab3da480b3b69ffa0aac7b7878b5a0039e7ab429411",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "NOTICE",
+        "path": "NOTICE",
+        "url": "https://huggingface.co/FluidInference/phonon-2-coreml/resolve/1702fc22e76f203d5ca464cd5d3ef130a45ce2c0/NOTICE",
+        "size": 2741,
+        "checksum": "00624a5043e7ce74029317b024132ca5286116d6fbf3191d226374bc8273789f",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "Preprocessor.mlmodelc/analytics/coremldata.bin",
+        "path": "Preprocessor.mlmodelc/analytics/coremldata.bin",
+        "url": "https://huggingface.co/FluidInference/phonon-2-coreml/resolve/1702fc22e76f203d5ca464cd5d3ef130a45ce2c0/Preprocessor.mlmodelc/analytics/coremldata.bin",
+        "size": 243,
+        "checksum": "c9beeb989c8d66f8be11df59bc6df277ec76cee404f6865b46243835ef562f6d",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "Preprocessor.mlmodelc/coremldata.bin",
+        "path": "Preprocessor.mlmodelc/coremldata.bin",
+        "url": "https://huggingface.co/FluidInference/phonon-2-coreml/resolve/1702fc22e76f203d5ca464cd5d3ef130a45ce2c0/Preprocessor.mlmodelc/coremldata.bin",
+        "size": 486,
+        "checksum": "dbde3f2300842c1fd51ef3ff948a0bcffe65ffd2dca10707f2509f32c1d65b1d",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "Preprocessor.mlmodelc/metadata.json",
+        "path": "Preprocessor.mlmodelc/metadata.json",
+        "url": "https://huggingface.co/FluidInference/phonon-2-coreml/resolve/1702fc22e76f203d5ca464cd5d3ef130a45ce2c0/Preprocessor.mlmodelc/metadata.json",
+        "size": 2841,
+        "checksum": "2a98699e22d279dd37fa1d238aeb1c6db1df0d6fad687775324157689d8f3acf",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "Preprocessor.mlmodelc/model.mil",
+        "path": "Preprocessor.mlmodelc/model.mil",
+        "url": "https://huggingface.co/FluidInference/phonon-2-coreml/resolve/1702fc22e76f203d5ca464cd5d3ef130a45ce2c0/Preprocessor.mlmodelc/model.mil",
+        "size": 28181,
+        "checksum": "4b8518a956450fec57f06c2a21bdffc26973f7f1fa6842fb38fe917f896b6b93",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "Preprocessor.mlmodelc/weights/weight.bin",
+        "path": "Preprocessor.mlmodelc/weights/weight.bin",
+        "url": "https://huggingface.co/FluidInference/phonon-2-coreml/resolve/1702fc22e76f203d5ca464cd5d3ef130a45ce2c0/Preprocessor.mlmodelc/weights/weight.bin",
+        "size": 491072,
+        "checksum": "129b76e3aeafa8afa3ea76d995b964b145fe83700d579f6ff42c4c38fa0968ea",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "parakeet_v3_vocab.json",
+        "path": "parakeet_v3_vocab.json",
+        "url": "https://huggingface.co/FluidInference/phonon-2-coreml/resolve/1702fc22e76f203d5ca464cd5d3ef130a45ce2c0/parakeet_v3_vocab.json",
+        "size": 151122,
+        "checksum": "7ec60e05f1b24480736ec0eed40900f4626bce1fa9a60fd700ec7e2a59198735",
+        "checksumType": "sha256"
+      }
+    ]
+  },
+  {
+    "id": "ribbon1",
+    "title": "Ribbon 1",
+    "family": "tdtCoreML",
+    "live": false,
+    "detail": "Verbatim dictation and technical speech in 25 languages. Core ML, iOS 17 or macOS 14.",
+    "featureDim": 128,
+    "source": "https://huggingface.co/OpenWhispr/ribbon-1",
+    "license": "AGPL-3.0",
+    "files": [
+      {
+        "role": "archive",
+        "path": "ribbon.zip",
+        "url": "https://huggingface.co/OpenWhispr/ribbon-1/resolve/54e728bc1eaa755c71c825240fd751088f534d08/coreml/openwhispr-ribbon-1-coreml.zip",
+        "size": 555989237,
+        "checksum": "4bfb8d5697be8398c64ebb3bdb19c661ceb69719e977d277e52c08d4eae51022",
+        "checksumType": "sha256"
+      }
+    ],
+    "archiveMembers": [
+      {
+        "path": "Decoder.mlmodelc/analytics/coremldata.bin",
+        "offset": 98,
+        "compressed": 153,
+        "size": 243,
+        "checksum": "a372b8a6e33c8135fa247d3654d5b08b2e21f8e3c99a0fce92985edf3eefd8db"
+      },
+      {
+        "path": "Decoder.mlmodelc/coremldata.bin",
+        "offset": 339,
+        "compressed": 315,
+        "size": 564,
+        "checksum": "c4fe4c66793c79835930ab73586d5ecd9d9992342e00155e9a0abba68e1ba418"
+      },
+      {
+        "path": "Decoder.mlmodelc/metadata.json",
+        "offset": 741,
+        "compressed": 775,
+        "size": 3428,
+        "checksum": "e1995c7aafca10d96d8362049de0875aadae32dbd04ff53334e9c22c4f2a4ebe"
+      },
+      {
+        "path": "Decoder.mlmodelc/model.mil",
+        "offset": 1599,
+        "compressed": 1762,
+        "size": 13107,
+        "checksum": "ce473198f6fd57fde18dcbbed3edf6824b8c5d9273ced69e4ccb553ec27f98f0"
+      },
+      {
+        "path": "Decoder.mlmodelc/weights/weight.bin",
+        "offset": 3453,
+        "compressed": 21828463,
+        "size": 23612672,
+        "checksum": "b8d40f6b915e5d7d2b73099a8725bbb81fb8b0a6a8faccfcc7bcb22562afe540"
+      },
+      {
+        "path": "Encoder.mlmodelc/analytics/coremldata.bin",
+        "offset": 21832014,
+        "compressed": 153,
+        "size": 243,
+        "checksum": "91d79581f7603144617c26fb896b278165a827427e5eb54ca0b4c9d4299eab32"
+      },
+      {
+        "path": "Encoder.mlmodelc/coremldata.bin",
+        "offset": 21832255,
+        "compressed": 288,
+        "size": 498,
+        "checksum": "39a7fb1df8585d62b6387db131ecef9199492eea4a6c102b28c9a17620267c9e"
+      },
+      {
+        "path": "Encoder.mlmodelc/metadata.json",
+        "offset": 21832630,
+        "compressed": 857,
+        "size": 2950,
+        "checksum": "501c06b1d995df5aad347bd243197f56b8a124e255ed902000021757ca994685"
+      },
+      {
+        "path": "Encoder.mlmodelc/model.mil",
+        "offset": 21833570,
+        "compressed": 64233,
+        "size": 1027998,
+        "checksum": "393976d56c8f12e802512b1344a7846c1e5ecd71639de111fefb48be254a3ed2"
+      },
+      {
+        "path": "Encoder.mlmodelc/weights/weight.bin",
+        "offset": 21897895,
+        "compressed": 521255740,
+        "size": 594211328,
+        "checksum": "d8d4733256075712cd1223f65b7496140cb0d5c68027c2d26427201dd83533f4"
+      },
+      {
+        "path": "JointDecisionv3.mlmodelc/analytics/coremldata.bin",
+        "offset": 543153741,
+        "compressed": 153,
+        "size": 243,
+        "checksum": "bac164ec0f3e9da28ecfa926780d4ac04f5487daa973e354fa349a3acf666d7a"
+      },
+      {
+        "path": "JointDecisionv3.mlmodelc/coremldata.bin",
+        "offset": 543153990,
+        "compressed": 333,
+        "size": 599,
+        "checksum": "66cedaff63b8e2f73a297a2acb75fad118785d654e9ef77c6f0af3550ef17fdb"
+      },
+      {
+        "path": "JointDecisionv3.mlmodelc/metadata.json",
+        "offset": 543154418,
+        "compressed": 813,
+        "size": 3575,
+        "checksum": "75cdcf48dbbf52818bbe86911c13ca2f6cc93ac49074ab586d7aa33cbd690920"
+      },
+      {
+        "path": "JointDecisionv3.mlmodelc/model.mil",
+        "offset": 543155322,
+        "compressed": 1725,
+        "size": 11762,
+        "checksum": "bfb23f1843062cbf59d02060dc2219597f14adf7db29ab1ac32c45045656c5dd"
+      },
+      {
+        "path": "JointDecisionv3.mlmodelc/weights/weight.bin",
+        "offset": 543157147,
+        "compressed": 11480594,
+        "size": 12650456,
+        "checksum": "cd624e9af1bd5c78c0f3fb8a9fc7d407c093e6ada66f5350f48db19a19295724"
+      },
+      {
+        "path": "Preprocessor.mlmodelc/analytics/coremldata.bin",
+        "offset": 554637844,
+        "compressed": 153,
+        "size": 243,
+        "checksum": "fca742b183aa2a8b9164d79799433453a2eacbe2061d902ad9283f628be18c64"
+      },
+      {
+        "path": "Preprocessor.mlmodelc/coremldata.bin",
+        "offset": 554638090,
+        "compressed": 286,
+        "size": 486,
+        "checksum": "7e6f0df3c15b12cb05d217931ed1445bbc0dd38c04b4ec8debc2e53b500455ea"
+      },
+      {
+        "path": "Preprocessor.mlmodelc/metadata.json",
+        "offset": 554638468,
+        "compressed": 802,
+        "size": 2886,
+        "checksum": "df09e2d3b8bb1addbbc8616a6cd853cd95a83c0c464810ffedb2f5b72dd07b6c"
+      },
+      {
+        "path": "Preprocessor.mlmodelc/model.mil",
+        "offset": 554639358,
+        "compressed": 516915,
+        "size": 1834443,
+        "checksum": "b7588591f6dd188902feef40721ba3683f5bc8799a410a815cedd42cc358542a"
+      },
+      {
+        "path": "Preprocessor.mlmodelc/weights/weight.bin",
+        "offset": 555156370,
+        "compressed": 779667,
+        "size": 1953088,
+        "checksum": "ca10b0a7dbb536e2e46451d55823b47a8d81ee49b26557704f27073c75f5199f"
+      },
+      {
+        "path": "config.json",
+        "offset": 555936105,
+        "compressed": 441,
+        "size": 948,
+        "checksum": "ff2dee48bb2e8e189707af5cb74e9037c96e785668ed4119ab3ee86a7ea2caa9"
+      },
+      {
+        "path": "manifest.json",
+        "offset": 555936616,
+        "compressed": 1319,
+        "size": 3902,
+        "checksum": "a8926fc9a2708b63db3f19130ec828294044abe9f70320ce2e17554cd8005460"
+      },
+      {
+        "path": "parakeet_vocab.json",
+        "offset": 555938011,
+        "compressed": 48765,
+        "size": 151214,
+        "checksum": "da04b4a237e309851e86cfb62b8c1a0127805a36eb8cfe006549970d5f6c111d"
+      }
+    ]
+  },
+  {
+    "id": "voxNexus",
+    "title": "VoxNexus English 24M",
+    "family": "transducer",
+    "live": true,
+    "detail": "Lightweight English streaming. Import the authorized int8 folder from Hugging Face.",
+    "featureDim": 80,
+    "source": "https://huggingface.co/voxnexusai/VoxNexus-ASR-en-24M-v1",
+    "license": "VoxNexus ASR Community 1.0",
+    "files": [
+      {
+        "role": "encoder",
+        "path": "encoder.onnx",
+        "url": "https://huggingface.co/voxnexusai/VoxNexus-ASR-en-24M-v1/resolve/4e25a9508c73841d9cf364dc3e807095a3cc2410/int8/encoder.onnx",
+        "size": 26217513,
+        "checksum": "a5446e4c78ae4b3aa1069423e2f3f48f3d84abe1ea42db3e61e0e8f581819023",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "decoder",
+        "path": "decoder.onnx",
+        "url": "https://huggingface.co/voxnexusai/VoxNexus-ASR-en-24M-v1/resolve/4e25a9508c73841d9cf364dc3e807095a3cc2410/int8/decoder.onnx",
+        "size": 671761,
+        "checksum": "48304c8f7780b9aa4dc5b500649a85196eebc7d35bc6a5f4474f617a1b5d941e",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "joiner",
+        "path": "joiner.onnx",
+        "url": "https://huggingface.co/voxnexusai/VoxNexus-ASR-en-24M-v1/resolve/4e25a9508c73841d9cf364dc3e807095a3cc2410/int8/joiner.onnx",
+        "size": 391513,
+        "checksum": "81aa3e008fb45219f626da29f1a135e894b5bffa6fdc298e74e067b60fbb5d86",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "tokens",
+        "path": "tokens.txt",
+        "url": "https://huggingface.co/voxnexusai/VoxNexus-ASR-en-24M-v1/resolve/4e25a9508c73841d9cf364dc3e807095a3cc2410/int8/tokens.txt",
+        "size": 7874,
+        "checksum": "cecc0ae78ab3cd051a050818df6cf111ef553939",
+        "checksumType": "git-blob"
+      }
+    ]
+  },
+  {
+    "id": "qwenLarge",
+    "title": "Qwen3-ASR 1.7B",
+    "family": "crispasr",
+    "live": true,
+    "detail": "Multilingual streaming with revisable captions. High memory use.",
+    "featureDim": 0,
+    "source": "https://huggingface.co/Qwen/Qwen3-ASR-1.7B",
+    "license": "Apache-2.0",
+    "files": [
+      {
+        "role": "model",
+        "path": "qwen3-asr-1.7b-q4_k.gguf",
+        "url": "https://huggingface.co/cstr/qwen3-asr-1.7b-GGUF/resolve/4ce923c5130a538937b4e692d97f80e92414aea7/qwen3-asr-1.7b-q4_k.gguf",
+        "size": 1607208832,
+        "checksum": "c63ddb13133829495c8317f5135b2b3a81dd5e4c5f9e3691f5e18c1b87ed8626",
+        "checksumType": "sha256"
+      }
+    ]
+  },
+  {
+    "id": "voxtralRealtime",
+    "title": "Voxtral Realtime 4B",
+    "family": "crispasr",
+    "live": true,
+    "detail": "Multilingual streaming. Very high memory use. Best on newer devices.",
+    "featureDim": 0,
+    "source": "https://huggingface.co/mistralai/Voxtral-Mini-4B-Realtime-2602",
+    "license": "Apache-2.0",
+    "files": [
+      {
+        "role": "model",
+        "path": "voxtral-mini-4b-realtime-q4_k.gguf",
+        "url": "https://huggingface.co/cstr/voxtral-mini-4b-realtime-GGUF/resolve/1c61dc461970d53264d784363b31ca113c7e01fd/voxtral-mini-4b-realtime-q4_k.gguf",
+        "size": 2524137216,
+        "checksum": "7dda1dba692f18c9d30a6064943b92c562853b399e96320929d2e1399c9d41cc",
+        "checksumType": "sha256"
+      }
+    ]
   }
 ]

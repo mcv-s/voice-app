@@ -14,6 +14,8 @@ struct MicrophoneSnapshot: Sendable {
     let peakDecibels: Float?
     let receivedBuffers: Int
     let convertedFrames: Int
+    let skippedFrames: Int
+    let peakBacklog: Int
     let inputName: String
 }
 
@@ -33,6 +35,8 @@ final class AudioCapture: @unchecked Sendable {
     private(set) var diagnosticInput = "Microphone"
     private var captureError: String?
     private var tapped = false
+    private var skippedFrames = 0
+    private var peakBacklog = 0
     private var firstBufferedFrame = 0
     private var lastReadFrame = 0
     private var paused = false
@@ -50,6 +54,7 @@ final class AudioCapture: @unchecked Sendable {
     private func reset() {
         lock.lock(); defer { lock.unlock() }
         leveler = SpeechLeveler()
+        skippedFrames = 0; peakBacklog = 0
         samples = []; readOffset = 0; firstBufferedFrame = 0; lastReadFrame = 0; heldPeak = 0; recordingPeak = 0; receivedBuffers = 0; convertedFrames = 0; captureError = nil
     }
 
@@ -248,8 +253,10 @@ final class AudioCapture: @unchecked Sendable {
         convertedFrames += values.count
         samples.append(contentsOf: values)
         let unread = samples.count - readOffset
+        peakBacklog = max(peakBacklog, min(unread, LiveBuffer.capacity))
         let discard = LiveBuffer.discard(unread)
         if discard > 0 {
+            skippedFrames += discard
             readOffset += discard; firstBufferedFrame += discard
         }
         compactSamples()
@@ -298,7 +305,8 @@ final class AudioCapture: @unchecked Sendable {
         return MicrophoneSnapshot(level: (db + 60) / 60, decibels: db,
                                   peakDecibels: recordingPeak > 0 ? 20 * log10(recordingPeak) : nil,
                                   receivedBuffers: receivedBuffers,
-                                  convertedFrames: convertedFrames, inputName: inputName.isEmpty ? "Microphone" : inputName)
+                                  convertedFrames: convertedFrames, skippedFrames: skippedFrames,
+                                  peakBacklog: peakBacklog, inputName: inputName.isEmpty ? "Microphone" : inputName)
     }
 
     func stop() {
@@ -368,11 +376,15 @@ extension AudioCapture {
             for i in 0..<1600 { buffer.floatChannelData![0][i] = 0.1 * sin(Float(block * 1600 + i) * 0.1) }
             capture.consume(buffer, target: target, converter: converter)
         }
+        let beforeRead = capture.microphoneSnapshot()
         let slice = try capture.takeLatest()
         guard let url = await recorder.close() else { return false }
         defer { try? FileManager.default.removeItem(at: url) }
         let saved = try AVAudioFile(forReading: url)
-        return saved.length == 224000 && slice != nil && slice!.startFrame >= 96000 && slice!.skippedFrames > 0 && slice!.samples.count == 1600
+        guard let slice else { return false }
+        return saved.length == 224000 && slice.startFrame >= 96000 && slice.samples.count == 1600 &&
+            beforeRead.peakBacklog == LiveBuffer.capacity && beforeRead.skippedFrames == slice.skippedFrames &&
+            beforeRead.skippedFrames == slice.startFrame
     }
 }
 #endif

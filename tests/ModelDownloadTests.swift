@@ -97,6 +97,9 @@ final class ModelLibrary {
     func downloadProgress(_ job: Job, fraction: Double) { self.fraction = fraction }
     func downloadVerifying(_ job: Job) {}
     func report(_ text: String) { fatalError(text) }
+    nonisolated static func unpackIfNeeded(_ spec: ModelSpec, in folder: URL) throws {
+        if spec.id == "brokenArchive" { throw URLError(.cannotDecodeContentData) }
+    }
     nonisolated static func verify(_ file: URL, asset: ModelAsset) throws {
         guard try Data(contentsOf: file) == Data(asset.checksum.utf8) else { throw URLError(.cannotDecodeContentData) }
     }
@@ -197,5 +200,11 @@ struct ModelDownloadTests {
         precondition(ModelCatalog.neuralEngineInstalled(first) && ModelCatalog.installed(first))
         precondition(FileManager.default.fileExists(atPath: ModelCatalog.neuralEngineDirectory(first).appendingPathComponent("sub/b").path))
         print("PASS optional nested model files install independently of the original model")
+        let broken = CaptionModel(id: "brokenArchive")
+        try optional.enqueue(.init(broken))
+        for asset in optional.session.downloads.suffix(2) { try complete(optional, asset) }
+        for _ in 0..<100 where !lib.pending.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(lib.failed.last == broken && !ModelCatalog.installed(broken))
+        print("PASS failed archive expansion cannot publish an installation receipt")
     }
 }

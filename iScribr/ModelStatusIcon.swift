@@ -1,4 +1,5 @@
 import Combine
+import UniformTypeIdentifiers
 import SwiftUI
 
 /// The same download/use symbols on iPhone and Mac, in every model picker.
@@ -108,6 +109,45 @@ struct ModelDownloadState: View {
     }
 }
 
+struct VoxNexusImport: View {
+    @ObservedObject var library: ModelLibrary
+    @Environment(\.dismiss) private var dismiss
+    @State private var picking = false
+    @State private var importing = false
+    @State private var issue: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Import VoxNexus").font(.title2.bold())
+            Text("Request access from the publisher. Save encoder.onnx, decoder.onnx, joiner.onnx and tokens.txt from the English int8 folder together in one folder.")
+            if let spec = CaptionModel.voxNexus.spec, let revision = spec.files.first?.url.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent {
+                Link("Open model and license", destination: spec.source)
+                Link("Open int8 files", destination: spec.source.appendingPathComponent("tree/\(revision)/int8"))
+            }
+            if let issue { Text(issue).foregroundStyle(.secondary) }
+            HStack {
+                Button("Cancel") { dismiss() }
+                Spacer()
+                if importing { ProgressView() }
+                Button("Choose folder") { picking = true }.buttonStyle(.borderedProminent)
+            }.disabled(importing)
+        }
+        .padding(24)
+        .frame(maxWidth: 440)
+        .interactiveDismissDisabled(importing)
+        .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
+            Task { @MainActor in
+                importing = true
+                defer { importing = false }
+                do {
+                    try await library.importVoxNexus(from: result.get())
+                    dismiss()
+                } catch { issue = error.localizedDescription }
+            }
+        }
+    }
+}
+
 struct ModelAction: View {
     @ObservedObject var library: ModelLibrary
     let model: CaptionModel
@@ -116,10 +156,14 @@ struct ModelAction: View {
     var installed: Bool? = nil
     var selectsMissingModel = false
     let action: () -> Void
+    @State private var importing = false
 
     var body: some View {
         VStack(spacing: 2) {
-            Button(action: action) {
+            Button {
+                if model == .voxNexus && !selectsMissingModel && !ModelCatalog.installed(model) { importing = true }
+                else { action() }
+            } label: {
                 Group {
                     if library.downloading == model { ProgressView().controlSize(.small) }
                     else { ModelStatusIcon(model: model, selected: selected, installed: installed).font(.title2) }
@@ -128,8 +172,9 @@ struct ModelAction: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
+            .sheet(isPresented: $importing) { VoxNexusImport(library: library) }
             .disabled(!available || !model.isSupported || library.isPending(model))
-            .accessibilityLabel(selected ? "Selected model" : (installed ?? ModelCatalog.installed(model)) || selectsMissingModel ? "Use model" : "Download model")
+            .accessibilityLabel(selected ? "Selected model" : (installed ?? ModelCatalog.installed(model)) || selectsMissingModel ? "Use model" : model == .voxNexus ? "Import model" : "Download model")
             Text(model.sizeLabel).font(.caption2).foregroundStyle(.secondary)
         }.frame(width: 56)
     }

@@ -4,6 +4,7 @@ struct UploadModelPicker: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var library: ModelLibrary
     @Binding var selection: CaptionModel
+    @State private var importing = false
     var recordingAction: (() -> Void)?
     var sharedModels: Set<CaptionModel>?
     private func installed(_ model: CaptionModel) -> Bool {
@@ -42,6 +43,7 @@ struct UploadModelPicker: View {
                 }
             }
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button(recordingAction == nil ? "Done" : "Cancel") { dismiss() } } }
+            .sheet(isPresented: $importing) { VoxNexusImport(library: library) }
             .alert("Model", isPresented: Binding(get: { library.issue != nil }, set: { if !$0 { library.issue = nil } })) { Button("OK") { library.issue = nil } } message: { Text(library.issue ?? "") }
     }
     private func modelRow(_ model: CaptionModel) -> some View {
@@ -65,6 +67,8 @@ struct UploadModelPicker: View {
         if installed(model) || sharedModels != nil {
             selection = model
             if recordingAction == nil { dismiss() }
+        } else if model == .voxNexus {
+            importing = true
         } else {
             library.download(model)
         }

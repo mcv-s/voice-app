@@ -213,7 +213,8 @@ final class BackgroundModelDownloads: NSObject, URLSessionDownloadDelegate {
             }
             #if os(iOS)
             let space = try job.folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage
-            guard missing == 0 || space.map({ $0 > missing + 50_000_000 }) ?? true else {
+            let required = missing + (job.neural ? 0 : (job.model.spec?.expandedBytes ?? 0))
+            guard required == 0 || space.map({ $0 > required + 50_000_000 }) ?? true else {
                 throw CaptionError.message("Not enough free storage for this model. Remove an unused model first.")
             }
             #endif
@@ -360,6 +361,9 @@ final class BackgroundModelDownloads: NSObject, URLSessionDownloadDelegate {
             for asset in assets {
                 try Task.checkCancellation()
                 try ModelLibrary.verify(job.folder.appendingPathComponent(asset.path), asset: asset)
+            }
+            if !job.neural, let spec = job.model.spec {
+                try ModelLibrary.unpackIfNeeded(spec, in: job.folder)
             }
             receipt = job.receipt
         }

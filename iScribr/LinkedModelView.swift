@@ -13,7 +13,7 @@ struct LinkedModelView: View {
                 TextField("Model name", text: $name)
                 linkField
             } footer: {
-                Text("Use a direct HTTPS link to a standalone CrispASR GGUF for Cohere, Parakeet, or SenseVoice.")
+                Text("Use a direct HTTPS link to a standalone CrispASR GGUF for Cohere, Parakeet, SenseVoice, Qwen3-ASR or Voxtral Realtime.")
             }
             .disabled(library.importingLinkedModel)
 

@@ -68,6 +68,12 @@ extension VoiceStore {
             if let savedChoice { UserDefaults.standard.set(savedChoice, forKey: "uploadModel") }
             else { UserDefaults.standard.removeObject(forKey: "uploadModel") }
             let streaming: [CaptionModel] = [.parakeetUnifiedLive, .nemotron35Fast]
+            report["additional_speech_routes"] = [CaptionModel.voxtralRealtime, .qwenLarge].allSatisfy {
+                $0.isLive && $0.spec?.family == "crispasr" && $0.canTranscribeFiles
+            } && CaptionModel.voxNexus.isLive && CaptionModel.voxNexus.spec?.featureDim == 80 &&
+                [CaptionModel.phonon2, .ribbon1].allSatisfy {
+                    $0.usesCoreMLTransducer && !$0.isLive && $0.supportsSecondPass == $0.isSupported
+                }
             let ultra = CaptionModel.parakeetUltra
             report["new_live_model_routes"] = streaming.allSatisfy { $0.isLive && $0.spec?.family == "transducer" } &&
                 !ultra.isLive && ultra.spec?.family == "offlineTransducer" && ultra.supportsSecondPass

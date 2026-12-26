@@ -20,6 +20,7 @@ final class PerformanceTrace: @unchecked Sendable {
         var live = CaptureHealth()
         var backlog = 0
         var peakQueue = 0
+        var dropped = 0
         var microphone = "—"
         var peakInput: Float?
         var correction = "Off"
@@ -73,11 +74,12 @@ final class PerformanceTrace: @unchecked Sendable {
     }
     func observe(_ health: CaptureHealth) { lock.withLock { state.live = health } }
     func recovery(_ value: String) { lock.withLock { state.recovery = value } }
-    func meter(_ peakInput: Float?, backlog: Int, microphone: String) {
+    func meter(_ input: MicrophoneSnapshot, backlog: Int, microphone: String) {
         lock.withLock {
-            state.peakInput = peakInput
+            state.peakInput = input.peakDecibels
             state.backlog = backlog
-            state.peakQueue = max(state.peakQueue, backlog)
+            state.dropped = input.skippedFrames
+            state.peakQueue = input.peakBacklog
             state.microphone = microphone
         }
     }
@@ -188,6 +190,14 @@ private final class PerformanceSampler: NSObject, ObservableObject {
         let memory = now.memory.map { "\($0 / 1_048_576) MiB" } ?? "—"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "—"
         let live = s.live
+        func seconds(_ value: Double) -> String { String(format: "%.2f s", max(0, value)) }
+        let decoder: String
+        if let start = live.loadingSince { decoder = "Loading · " + seconds(p.systemUptime - start) }
+        else if let start = live.decodingSince { decoder = "Decoding · " + seconds(p.systemUptime - start) }
+        else if live.incomplete > 0 { decoder = "Stopped · " + duration(live.incomplete) + " unfinished" }
+        else if !s.active || s.activity != "Live" { decoder = "Idle" }
+        else if live.buffered { decoder = "Buffering · " + duration(live.bufferedFrames) }
+        else { decoder = "Streaming" }
         let state = s.active ? s.activity : s.activity == "Idle" ? "Idle" : "Last · " + s.activity
         rows = [
             Row("Activity", state), Row("Model", s.model), Row("Engine", s.engine),
@@ -201,12 +211,21 @@ private final class PerformanceSampler: NSObject, ObservableObject {
             Row("Recording model", s.liveModel), Row("Recording configuration", s.liveRoute),
             Row("Start to capture", s.startup.map { String(format: "%.2f s", $0) } ?? "—"),
             Row("Microphone", s.microphone), Row("Peak input", s.peakInput.map { String(format: "%.0f dBFS", $0) } ?? "—"),
+            Row("Live decoder", decoder),
             Row("Decoder speed", live.throughput.map { String(format: "%.2f×", $0) } ?? "—"),
+            Row("Audio decoded", duration(live.frames)),
             Row("Audio backlog", duration(s.backlog)), Row("Peak backlog", duration(max(s.peakQueue, live.peak))),
-            Row("Skipped audio", duration(live.skipped)), Row("Gap / resume restarts", String(live.restarts)),
+            Row("Skipped audio", duration(max(s.dropped, live.skipped))), Row("Gap / resume restarts", String(live.restarts)),
             Row("Refinement", live.suspended ? "Suspended · " + s.correction : s.correction),
             Row("Gap recovery", s.recovery), Row("Build", build), Row("iOS", UIDevice.current.systemVersion)
         ]
+        if live.buffered, let index = rows.firstIndex(where: { $0.id == "Audio backlog" }) {
+            rows.insert(contentsOf: [
+                Row("Completed windows", String(live.windows)),
+                Row("Last window time", live.lastWindowSeconds.map(seconds) ?? "—")
+            ], at: index)
+            if let load = live.loadSeconds { rows.insert(Row("Model load", seconds(load)), at: index) }
+        }
     }
     var report: String { rows.map { $0.id + "  " + $0.value }.joined(separator: "\n") }
     func value(_ name: String) -> String { rows.first(where: { $0.id == name })?.value ?? "—" }
@@ -228,7 +247,7 @@ struct PerformanceMonitorView: View {
                 Button { details = true } label: {
                     VStack(spacing: 2) {
                         Text("CPU \(sampler.value("App CPU"))   \(sampler.value("Display FPS")) fps   Queue \(sampler.value("Audio backlog"))   Skipped \(sampler.value("Skipped audio"))")
-                        Text(sampler.value("Activity") + " · " + sampler.value("Configured"))
+                        Text((sampler.value("Activity") == "Live" ? sampler.value("Live decoder") : sampler.value("Activity")) + " · " + sampler.value("Configured"))
                     }.font(.caption.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.72)
                         .frame(maxWidth: .infinity).padding(.vertical, 5).background(.thinMaterial)
                 }.foregroundStyle(.primary).accessibilityHint("Opens the performance report")
@@ -255,7 +274,7 @@ struct PerformanceMonitorView: View {
                         ForEach(sampler.rows.dropFirst(14)) { row in LabeledContent(row.id, value: row.value) }
                     }
                     Section("Reading the numbers") {
-                        Text("CPU uses 100% per busy core. Display FPS counts display-link callbacks, which can vary with refresh rate. Decoder speed compares audio length to time in the recognizer. A growing queue means captions are falling behind.")
+                        Text("CPU uses 100% per busy core. Display FPS counts display-link callbacks, which can vary with refresh rate. Decoder speed compares processed audio with time spent recognizing it. Buffered models count completed decode windows only. Skipped audio counts live queue overflow, even during a long decode.")
                         Text("Configured lists the requested processors. For Granite, Planned operations shows how many operations Core ML assigned to each processor in the calibration plan. These counts do not measure load. Core ML can split operations across devices. Exact GPU and Neural Engine load is unavailable here.")
                     }
                 }.navigationTitle("Performance Monitor").navigationBarTitleDisplayMode(.inline)

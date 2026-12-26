@@ -51,6 +51,7 @@ struct MacModelsView: View {
     var purpose: MacModelPurpose
     var selection: Binding<CaptionModel>?
     @AppStorage("uploadModel") private var defaultModel = UploadPreferences.defaultModel.id
+    @State private var importingVoxNexus = false
     @State private var details: CaptionModel?
     @AppStorage("modelLibrarySort") private var sort = ModelLibrarySort.speed
     @State private var showingBenchmarks = false
@@ -122,11 +123,12 @@ struct MacModelsView: View {
                         }
                         let installed = ModelCatalog.installed(model)
                         Button {
+                            if model == .voxNexus && !installed { importingVoxNexus = true; return }
                             choose(model)
                             if installed && purpose == .transcription { details = nil }
                         } label: {
                             HStack {
-                                Text(installed && current == model ? "Using Model" : installed ? "Use model" : "Download Model")
+                                Text(installed && current == model ? "Using Model" : installed ? "Use model" : model == .voxNexus ? "Import model" : "Download Model")
                                 Spacer()
                                 VStack(spacing: 2) {
                                     if library.downloading == model { ProgressView().controlSize(.small) }
@@ -134,7 +136,8 @@ struct MacModelsView: View {
                                     Text(model.sizeLabel).font(.caption2).foregroundStyle(.secondary)
                                 }.frame(width: 56)
                             }.frame(minHeight: 44).contentShape(Rectangle())
-                        }.disabled(library.isPending(model))
+                        }.disabled(!model.isSupported || library.isPending(model))
+                            .sheet(isPresented: $importingVoxNexus) { VoxNexusImport(library: library) }
                             .accessibilityAddTraits(installed && current == model ? .isSelected : [])
                         ModelDownloadState(library: library, model: model)
                     }

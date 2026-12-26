@@ -106,7 +106,11 @@ actor OfflineRecognizer {
                 throw CaptionError.message("Not enough memory to load \(model.title). Close other apps or select a smaller model.")
             }
             try Task.checkCancellation()
-            bufferedGGUF = try GGUFSpeechRecognizer(modelURL: ModelCatalog.file(model, role: "model"), work: .live)
+            let plan = InferencePolicy.candidates(.crisp, work: .live, on: hardware, mode: RuntimeSelection.mode)[0]
+            #if os(iOS)
+            if CaptureHealth.windowEvent != nil { PerformanceTrace.shared.route(plan) }
+            #endif
+            bufferedGGUF = try GGUFSpeechRecognizer(modelURL: ModelCatalog.file(model, role: "model"), livePlan: plan)
             return
         }
         if model == .graniteTurbo, RuntimeSelection.plan?.isCoreML == true {
@@ -131,16 +135,38 @@ actor OfflineRecognizer {
         }
     }
 
+    func discardSpeechStream() { bufferedGGUF?.discardStream() }
+
+    func streamGGUF(_ samples: [Float], final: Bool) throws -> String {
+        guard let bufferedGGUF else { throw CaptionError.message("The live speech model is unavailable.") }
+        return try bufferedGGUF.streamText(samples, final: final)
+    }
+
     func decodeBuffered(_ samples: [Float], model: CaptionModel) async throws -> String {
         try Task.checkCancellation()
+        // Match each backend's silence gate. A bypassed window isn't an
+        // inference and must never inflate real-time throughput.
+        let audible = bufferedGGUF != nil ? GGUFSpeechRecognizer.audible(samples) :
+            samples.reduce(Float(0)) { $0 + $1 * $1 } > Float(samples.count) * 0.0000001
+        guard audible else {
+            await CaptureHealth.windowEvent?(.silence(frames: samples.count))
+            return ""
+        }
+        await CaptureHealth.windowEvent?(.started)
+        try Task.checkCancellation()
+        let began = ProcessInfo.processInfo.systemUptime
+        let text: String
         if let bufferedGGUF {
-            return try bufferedGGUF.transcribe(samples, offset: 0).map(\.text).joined(separator: " ")
+            text = try bufferedGGUF.transcribe(samples, offset: 0).map(\.text).joined(separator: " ")
+        } else if let bufferedWhisper {
+            text = try await bufferedWhisper.refine(samples: samples)
+        } else {
+            text = try await decodeWindow(samples, model: model)
         }
-        if let bufferedWhisper {
-            return try await bufferedWhisper.refine(samples: samples)
-        }
-        guard !samples.isEmpty, samples.reduce(Float(0), { $0 + $1 * $1 }) / Float(samples.count) > 0.0000001 else { return "" }
-        return try await decodeWindow(samples, model: model)
+        try Task.checkCancellation()
+        let seconds = ProcessInfo.processInfo.systemUptime - began
+        await CaptureHealth.windowEvent?(.finished(frames: samples.count, seconds: seconds))
+        return text
     }
 
     private func prepareNeuralRecognizer(for model: CaptionModel) async {
@@ -310,6 +336,8 @@ enum TranscriptJoiner {
 final class NativeTransducer {
     private let tokenizer: Tokenizer
     private let decoder: RnntDecoder
+    private let preprocessor: MLModel?
+    private let phonon: Bool
     private let encoderURL: URL
     private var encoder: MLModel?
     private var units: MLComputeUnits?
@@ -327,14 +355,20 @@ final class NativeTransducer {
         waveform = tdt
         self.streaming = streaming
         let name = streaming ? "nemotron_unified_encoder_streaming_70_2_5_int8" : "nemotron_unified_encoder_int8"
-        encoderURL = root.appendingPathComponent((tdt ? "MelEncoder" : name) + ".mlmodelc")
+        phonon = model == .phonon2
+        let separate = model == .phonon2 || model == .ribbon1
+        let encoderName = separate ? "Encoder" : (tdt ? "MelEncoder" : name)
+        encoderURL = root.appendingPathComponent(encoderName + ".mlmodelc")
         let config = MLModelConfiguration()
         config.computeUnits = .cpuOnly
         func load(_ name: String) throws -> MLModel {
             try MLModel(contentsOf: root.appendingPathComponent(name + ".mlmodelc"), configuration: config)
         }
-        tokenizer = try Tokenizer(vocabPath: root.appendingPathComponent(tdt ? "parakeet_v3_vocab.json" : "vocab.json"))
-        guard tokenizer.vocabulary.count == (tdt ? 8192 : 4095) else {
+        preprocessor = separate ? try load("Preprocessor") : nil
+        let vocab = model == .ribbon1 ? "parakeet_vocab.json" : (tdt ? "parakeet_v3_vocab.json" : "vocab.json")
+        tokenizer = try Tokenizer(vocabPath: root.appendingPathComponent(vocab))
+        let blank = model == .ribbon1 ? 8198 : (tdt ? 8192 : 4095)
+        guard tokenizer.vocabulary.count == blank else {
             throw CaptionError.message("Incompatible speech vocabulary.")
         }
         decoder = try RnntDecoder(decoderModel: load(tdt ? "Decoder" : "nemotron_unified_decoder"),
@@ -356,7 +390,9 @@ final class NativeTransducer {
             let out = signal.dataPointer.assumingMemoryBound(to: Float.self)
             samples.withUnsafeBufferPointer { out.update(from: $0.baseAddress!, count: $0.count) }
             (out + samples.count).update(repeating: 0, count: 240000 - samples.count)
-            return try MLDictionaryFeatureProvider(dictionary: ["audio_signal": signal, "audio_length": scalar(samples.count)])
+            let raw = try MLDictionaryFeatureProvider(dictionary: ["audio_signal": signal, "audio_length": scalar(samples.count)])
+            if let preprocessor { return try preprocessor.prediction(from: raw) }
+            return raw
         }
         let frames = streaming ? 617 : 1501
         let values = features.computeFlat(audio: samples)
@@ -380,6 +416,11 @@ final class NativeTransducer {
             let config = MLModelConfiguration()
             config.computeUnits = requested
             encoder = nil
+            if phonon {
+                guard #available(iOS 18, macOS 15, *) else { throw CaptionError.message("Phonon-2 requires iOS 18 or macOS 15.") }
+                // The preprocessor returns a padded 1 x 128 x 1501 mel tensor.
+                config.functionName = "enc_15000ms"
+            }
             encoder = try MLModel(contentsOf: encoderURL, configuration: config)
             units = requested
         }

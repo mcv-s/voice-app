@@ -51,6 +51,46 @@ enum GapRepair {
 }
 
 struct CaptureHealth: Sendable {
+    enum WindowEvent: Sendable {
+        case started, waiting
+        case finished(frames: Int, seconds: Double)
+        case silence(frames: Int)
+    }
+    // Only the primary recording task reports windows. File and correction
+    // passes may use the same recognizer implementations concurrently.
+    @TaskLocal static var windowEvent: (@Sendable (WindowEvent) async -> Void)?
+    var loadingSince: Double?
+    var loadSeconds: Double?
+    var decodingSince: Double?
+    var lastWindowSeconds: Double?
+    var windows = 0
+    var buffered = false
+    var bufferedFrames = 0
+    var incomplete = 0
+    mutating func window(_ event: WindowEvent, now: Double) {
+        switch event {
+        case .started:
+            decodingSince = now
+        case .waiting:
+            decodingSince = nil
+        case let .finished(count, seconds):
+            decodingSince = nil
+            // Flushing an exact chunk boundary can take time without
+            // contributing additional audio or a new window.
+            decodeTime += seconds
+            if count == 0 {
+                if let lastWindowSeconds { self.lastWindowSeconds = lastWindowSeconds + seconds }
+                return
+            }
+            windows += 1
+            lastWindowSeconds = seconds
+            frames += count
+            bufferedFrames -= count
+        case let .silence(count):
+            bufferedFrames -= count
+        }
+    }
+
     var suspended = false
     private(set) var skipped = 0
     private(set) var restarts = 0
@@ -58,12 +98,16 @@ struct CaptureHealth: Sendable {
     private(set) var frames = 0
     private(set) var decodeTime = 0.0
     var throughput: Double? {
-        guard frames >= LiveBuffer.rate, decodeTime > 0 else { return nil }
+        guard (buffered ? windows > 0 : frames >= LiveBuffer.rate), decodeTime > 0 else { return nil }
         return Double(frames) / Double(LiveBuffer.rate) / decodeTime
     }
     mutating func record(frames: Int, seconds: Double, skipped: Int, restart: Bool, backlog: Int) {
-        self.frames += frames
-        decodeTime += max(0, seconds)
+        if buffered {
+            bufferedFrames += frames
+        } else {
+            self.frames += frames
+            decodeTime += max(0, seconds)
+        }
         self.skipped += skipped
         if skipped > 0 || restart { restarts += 1 }
         peak = max(peak, backlog)

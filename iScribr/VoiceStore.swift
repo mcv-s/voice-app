@@ -100,7 +100,11 @@ final class VoiceStore: ObservableObject {
     private var sessionCaptionModel: CaptionModel = .zipformer
     private let libraryCommit = IndexedArchive<Transcript>()
     private let checkpointWriter = RecordingCheckpoint(directory: VoiceStore.directory)
-    private let recognizer = CaptionEngine()
+    // A native call can outlive Stop. Never load a second live GGUF session
+    // while the previous one is still releasing its model.
+    private var pendingLiveDecode: Task<Void, Never>?
+    private var pendingLiveID: UUID?
+    private var pendingLiveModel: CaptionModel?
     private let audio = AudioCapture()
     private var loop: Task<Void, Never>?
     private var meter: Task<Void, Never>?
@@ -254,7 +258,7 @@ final class VoiceStore: ObservableObject {
         refiningID = nil
         defer {
             if !recording { preparingLiveCaptions = false }
-            busy = false
+            if recording || activeRecordingID == nil { busy = false }
         }
         let allowed: Bool
         #if DEBUG
@@ -288,11 +292,23 @@ final class VoiceStore: ObservableObject {
                 return
             }
         }
+        let recognizer = CaptionEngine()
+        let deferred = sessionModel.spec?.family == "crispasr"
+        var prepare: (@Sendable () async throws -> Void)?
         var pendingID: UUID?
         do {
             status = "Loading captions…"
             PerformanceTrace.shared.begin("Live", sessionModel)
-            try await recognizer.start(model: sessionModel, incremental: true)
+            if deferred {
+                let prior = pendingLiveDecode
+                prepare = {
+                    await prior?.value
+                    try Task.checkCancellation()
+                    try await recognizer.start(model: sessionModel, incremental: true)
+                }
+            } else {
+                try await recognizer.start(model: sessionModel, incremental: true)
+            }
             lastSavedID = nil
             captionDisplay.reset(); captionsSkipped = false
             let id = UUID()
@@ -323,14 +339,15 @@ final class VoiceStore: ObservableObject {
             PerformanceTrace.shared.started(after: captureDelay, correction: correctionModel)
             let session = LiveCaptionSession(id: id, audio: audio, recorder: refinementAudio,
                 engine: recognizer, writer: checkpointWriter, sentenceCase: sessionModel.usesSentenceCase,
+                buffered: deferred || !sessionModel.isLive, prepare: prepare,
                 secondPass: correction, canRefine: { [audio] in audio.refinementAvailable },
                 observe: { PerformanceTrace.shared.observe($0) })
             liveSession = session
             recordingMeter.update(level: 0, elapsed: 0, hint: "Speak or tap your microphone to test it.")
             text = ""; elapsed = 0; started = Date(); recording = true
             DisplaySleep.prevent(.recording, while: true)
-            status = "Listening"
-            loop = Task { [weak self] in await self?.process(session) }
+            status = deferred ? "Recording · Loading captions…" : "Listening"
+            loop = Task { [weak self] in await self?.process(session, recognizer: recognizer) }
             await liveActivity.start(id: id)
             guard recording else { return }
             var lastSignal = Date()
@@ -341,7 +358,7 @@ final class VoiceStore: ObservableObject {
                     let input = self.audio.microphoneSnapshot()
                     guard !Task.isCancelled else { return }
                     let backlog = self.audio.backlog
-                    PerformanceTrace.shared.meter(input.peakDecibels, backlog: backlog, microphone: self.audio.diagnosticInput)
+                    PerformanceTrace.shared.meter(input, backlog: backlog, microphone: self.audio.diagnosticInput)
                     if self.correctionModel != nil && backlog >= LiveBuffer.rate / 2 {
                         await session.checkPressure()
                         guard !Task.isCancelled else { return }
@@ -367,7 +384,6 @@ final class VoiceStore: ObservableObject {
                 }
             }
         } catch {
-            await recognizer.cancel()
             PerformanceTrace.shared.finish()
             await recognizer.cancel()
             audio.stop()
@@ -387,11 +403,14 @@ final class VoiceStore: ObservableObject {
         }
     }
 
-    private func process(_ session: LiveCaptionSession) async {
+    private func process(_ session: LiveCaptionSession, recognizer: CaptionEngine) async {
         let display = Task {
             for await frame in session.frames {
                 captionDisplay.apply(frame)
-                if preparingLiveCaptions { preparingLiveCaptions = false }
+                if preparingLiveCaptions {
+                    preparingLiveCaptions = false
+                    if recording && !paused && !muted { status = "Listening" }
+                }
                 if frame.skipped && !captionsSkipped { captionsSkipped = true }
                 if let issue = frame.issue, issue != error { error = issue }
             }
@@ -405,7 +424,26 @@ final class VoiceStore: ObservableObject {
         }
         await display.value
         PerformanceTrace.shared.finish()
-        await recognizer.cancel()
+        if let worker = await session.finishingWorker, let id = activeRecordingID {
+            pendingLiveID = id
+            pendingLiveModel = sessionCaptionModel
+            pendingLiveDecode = Task { [weak self] in
+                await worker.value
+                await recognizer.cancel()
+                guard let self, self.pendingLiveID == id else { return }
+                self.pendingLiveID = nil
+                self.pendingLiveModel = nil
+                self.pendingLiveDecode = nil
+                // If the user already kept this recording, resume its normal
+                // recovery path. Otherwise the save decision will do that.
+                guard self.lastSavedID == id, self.activeRecordingID == nil, !self.busy,
+                      !self.recording, self.uploads.activeModel == nil else { return }
+                self.repairIfNeeded(id)
+                if self.refiningID == nil { self.generateNotes(id) }
+            }
+        } else {
+            await recognizer.cancel()
+        }
         let closedAudio = await refinementAudio.close()
         let audioFailure = refinementAudio.recordingError()
         if let audioFailure { error = audioFailure }
@@ -496,6 +534,10 @@ final class VoiceStore: ObservableObject {
         guard refiningID == nil, let item = recordings.first(where: { $0.id == id && $0.unfinished != true }),
               item.cues?.contains(where: { $0.gapLine != nil }) == true,
               let url = audioURL(for: item) else { return }
+        if pendingLiveID == id {
+            PerformanceTrace.shared.recovery("Waiting for decoder")
+            return
+        }
         sessionRefinementModel = sessionCaptionModel
         refine(item, audioURL: url, model: sessionCaptionModel, gapsOnly: true)
     }
@@ -601,7 +643,7 @@ final class VoiceStore: ObservableObject {
 
     var currentSpeechModel: CaptionModel? { AppLayout.isDesktop ? UploadPreferences.model : recordingModel }
     func modelInUse(_ model: CaptionModel) -> Bool {
-        uploads.activeModel == model || (activeRecordingID != nil && (model == sessionCaptionModel || model == correctionModel || model == .speakers)) ||
+        pendingLiveModel == model || uploads.activeModel == model || (activeRecordingID != nil && (model == sessionCaptionModel || model == correctionModel || model == .speakers)) ||
         (refiningID != nil && (model == sessionRefinementModel || model == .speakers)) || (generatingNotesID != nil && model == activeNotesModel)
     }
     func selectModel(_ model: CaptionModel) {
@@ -635,7 +677,7 @@ final class VoiceStore: ObservableObject {
     func generateNotes(_ id: UUID, force: Bool = false, title: Bool? = nil, summary: Bool? = nil) {
         let wantsTitle = title ?? (force || notesAISettings.automaticTitles)
         let wantsSummary = summary ?? (force || notesAISettings.automaticSummaries)
-        guard wantsTitle || wantsSummary else { return }
+        guard pendingLiveID != id, wantsTitle || wantsSummary else { return }
         guard notesAISettings.installed else { if force { error = "Download a local language model in Models → Titles & summaries first." }; return }
         guard !recording, !busy, uploads.activeModel == nil, (!force || refiningID == nil), force || !attemptedNotes.contains(id),
               let transcript = recordings.first(where: { $0.id == id && $0.unfinished != true }), !transcript.text.isEmpty else { return }
@@ -755,8 +797,8 @@ final class VoiceStore: ObservableObject {
         recording = false; busy = true; audio.stop(); meter?.cancel()
         let finalInput = audio.microphoneSnapshot()
         elapsed = Double(finalInput.convertedFrames) / 16000
-        PerformanceTrace.shared.meter(finalInput.peakDecibels, backlog: audio.backlog, microphone: audio.diagnosticInput)
-        if let liveSession { Task { await liveSession.stop() } }
+        PerformanceTrace.shared.meter(finalInput, backlog: audio.backlog, microphone: audio.diagnosticInput)
+        if let liveSession { Task { await liveSession.stop(atFrame: finalInput.convertedFrames) } }
         recordingMeter.update(level: 0, elapsed: elapsed, hint: recordingMeter.reading.hint)
         status = "Finishing…"
         liveActivity.update(paused: paused, muted: muted, elapsed: elapsed, phase: "Finishing")
@@ -987,6 +1029,7 @@ extension VoiceStore {
         guard args.contains("--record-fixes-test") else { return }
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         var report: [String: Any] = [:]
+        let recognizer = CaptionEngine()
         let previous = selectedModel, previousFile = UserDefaults.standard.string(forKey: "uploadModel")
         defer { selectedModel = previous; UserDefaults.standard.set(previousFile, forKey: "uploadModel"); recording = false; busy = false; activeRecordingID = nil }
         do {

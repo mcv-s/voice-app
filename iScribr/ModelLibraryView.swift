@@ -98,9 +98,10 @@ struct ModelDetailView: View {
 
     var uploadSelection: Binding<CaptionModel>?
 
+    @State private var importing = false
     private func actionTitle(installed: Bool, selected: Bool) -> String {
         if selected { return "Using Model" }
-        if !installed { return "Download Model" }
+        if !installed { return model == .voxNexus ? "Import model" : "Download Model" }
         return "Use model"
     }
 
@@ -130,6 +131,7 @@ struct ModelDetailView: View {
                     let selection = model.isNotesAI ? notesAI.selectedModel : (uploadSelection?.wrappedValue ?? store.currentSpeechModel)
                     let selected = installed && selection == model
                     Button {
+                        if model == .voxNexus && !installed { importing = true; return }
                         if installed, let uploadSelection {
                             uploadSelection.wrappedValue = model
                             dismiss()
@@ -147,6 +149,7 @@ struct ModelDetailView: View {
                             }.frame(width: 56)
                         }.frame(minHeight: 44).contentShape(Rectangle())
                     }
+                    .sheet(isPresented: $importing) { VoxNexusImport(library: library) }
                     .disabled(!model.isSupported || library.isPending(model))
                     .accessibilityAddTraits(selected ? .isSelected : [])
                     .accessibilityIdentifier("use-model")

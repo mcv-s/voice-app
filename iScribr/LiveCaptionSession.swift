@@ -28,6 +28,14 @@ actor LiveCaptionSession {
     private let writer: RecordingCheckpoint
     private let sentenceCase: Bool
     private var timeline = CaptionTimeline()
+    private let prepare: (@Sendable () async throws -> Void)?
+    private let stopGrace: UInt64
+    private var appliedThrough = 0
+    private var stopFrame = 0
+    private var deadline: Task<Void, Never>?
+    private var completion: CheckedContinuation<Void, Error>?
+    private var worker: Task<Void, Never>?
+    private(set) var finishingWorker: Task<Void, Never>?
     private var stopping = false
     private var closed = false
     private var pending: Task<Void, Never>?
@@ -44,8 +52,13 @@ actor LiveCaptionSession {
 
     init(id: UUID, audio: AudioCapture, recorder: RefinementAudio, engine: CaptionEngine,
          writer: RecordingCheckpoint, sentenceCase: Bool,
+         buffered: Bool = false, prepare: (@Sendable () async throws -> Void)? = nil,
+         stopGrace: UInt64 = 2_000_000_000,
          secondPass: SecondPass? = nil, canRefine: @escaping @Sendable () -> Bool = { true },
          observe: @escaping @Sendable (CaptureHealth) -> Void = { _ in }) {
+        self.prepare = prepare
+        self.stopGrace = stopGrace
+        health.buffered = buffered
         self.observe = observe
         self.secondPass = secondPass
         self.canRefine = canRefine
@@ -58,9 +71,49 @@ actor LiveCaptionSession {
     }
 
     nonisolated var frames: AsyncStream<Frame> { stream.stream }
-    func stop() {
+    func stop(atFrame frame: Int = 0) {
+        guard !stopping else { return }
         stopping = true
+        stopFrame = frame
         discardPendingCorrections()
+        if prepare != nil { scheduleDeadline() }
+    }
+
+    // CrispASR has no interruptible session call. Give a normal final window
+    // time to finish, then save the audio and mark the unfinished interval.
+    private func scheduleDeadline() {
+        guard completion != nil, deadline == nil else { return }
+        deadline = Task {
+            do { try await Task.sleep(nanoseconds: stopGrace) } catch { return }
+            guard let completion else { return }
+            self.completion = nil
+            worker?.cancel()
+            finishingWorker = worker
+            worker = nil
+            let through = min(stopFrame, appliedThrough)
+            health.incomplete = stopFrame - through
+            if through < stopFrame {
+                let gap = RecognitionLine(id: "catchup-stop", text: "…", start: Double(through) / 16000,
+                                          end: Double(stopFrame) / 16000, complete: true)
+                _ = timeline.update([gap], sentenceCase: false)
+                skipped = true
+                scrollVersion &+= 1
+            }
+            completion.resume()
+        }
+    }
+
+    private func completeWorker(_ result: Result<Void, Error>) {
+        guard let completion else { return }
+        self.completion = nil
+        worker = nil
+        completion.resume(with: result)
+    }
+
+    private func window(_ event: CaptureHealth.WindowEvent) {
+        guard !Task.isCancelled, !closed else { return }
+        health.window(event, now: ProcessInfo.processInfo.systemUptime)
+        observe(health)
     }
 
     func discardPendingCorrections() {
@@ -88,10 +141,41 @@ actor LiveCaptionSession {
         }
         defer {
             timer.cancel()
+            deadline?.cancel()
             stop()
+            health.loadingSince = nil
+            health.decodingSince = nil
+            observe(health)
             publish()
             stream.continuation.finish()
         }
+        guard health.buffered else { return try await consumeAudio() }
+        try await CaptureHealth.$windowEvent.withValue({ [weak self] event in await self?.window(event) }) {
+            guard let prepare else { return try await consumeAudio() }
+            try await withCheckedThrowingContinuation { continuation in
+                completion = continuation
+                worker = Task {
+                    do {
+                        let start = ProcessInfo.processInfo.systemUptime
+                        health.loadingSince = start
+                        observe(health)
+                        try await prepare()
+                        try Task.checkCancellation()
+                        health.loadSeconds = ProcessInfo.processInfo.systemUptime - start
+                        health.loadingSince = nil
+                        observe(health)
+                        try await consumeAudio()
+                        completeWorker(.success(()))
+                    } catch {
+                        completeWorker(.failure(error))
+                    }
+                }
+                if stopping { scheduleDeadline() }
+            }
+        }
+    }
+
+    private func consumeAudio() async throws {
         while !stopping {
             try Task.checkCancellation()
             if let slice = try audio.takeLatest() { try await consume(slice) }
@@ -100,8 +184,11 @@ actor LiveCaptionSession {
                 try await Task.sleep(nanoseconds: 30_000_000)
             }
         }
-        while let slice = try audio.takeLatest(final: true) { try await consume(slice) }
-        apply(try await engine.accept([], final: true))
+        while !Task.isCancelled, let slice = try audio.takeLatest(final: true) { try await consume(slice) }
+        try Task.checkCancellation()
+        let final = try await engine.accept([], final: true)
+        try Task.checkCancellation()
+        apply(final)
     }
 
     private func consume(_ slice: LiveAudioSlice) async throws {
@@ -117,14 +204,25 @@ actor LiveCaptionSession {
             }
         }
         if slice.skippedFrames > 0 || slice.restartStream {
-            apply(try await engine.skip(to: Double(slice.startFrame) / 16000))
+            let gap = try await engine.skip(to: Double(slice.startFrame) / 16000)
+            try Task.checkCancellation()
+            apply(gap)
+            appliedThrough = slice.startFrame
+        }
+        if health.buffered {
+            health.record(frames: slice.samples.count, seconds: 0, skipped: slice.skippedFrames,
+                          restart: slice.restartStream, backlog: audio.backlog)
         }
         let started = ProcessInfo.processInfo.systemUptime
         let result = try await engine.accept(slice.samples)
-        health.record(frames: slice.samples.count, seconds: ProcessInfo.processInfo.systemUptime - started,
-                      skipped: slice.skippedFrames, restart: slice.restartStream, backlog: audio.backlog)
+        try Task.checkCancellation()
+        if !health.buffered {
+            health.record(frames: slice.samples.count, seconds: ProcessInfo.processInfo.systemUptime - started,
+                          skipped: slice.skippedFrames, restart: slice.restartStream, backlog: audio.backlog)
+        }
         checkPressure()
         apply(result)
+        appliedThrough = slice.startFrame + slice.samples.count - health.bufferedFrames
         observe(health)
         if !ready { ready = true; publish() }
     }

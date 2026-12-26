@@ -36,7 +36,7 @@ actor CaptionEngine {
             recurrent = try await CachedSpeechStream(model: model, streaming: incremental)
         } else if model.spec?.family == "unifiedCoreML" {
             unified = try await UnifiedStream(model: model)
-        } else if model.isLive {
+        } else if model.isLive && model.spec?.family != "crispasr" {
             let engine = StreamingRecognizer(); sherpa = engine
             try await engine.start(model: model, live: incremental)
         } else {
@@ -138,6 +138,11 @@ private actor BufferedCaptionRecognizer {
     private let sampleRate = 16_000
     private var pending: [Float] = []
     private var lines: [RecognitionLine] = []
+    private var turnFrames = 0
+    private var quietFrames = 0
+    private var partial = ""
+    private var measuredFrames = 0
+    private var measuredTime = 0.0
     private var decodedSamples = 0
 
     init(model: CaptionModel) { self.model = model }
@@ -146,6 +151,9 @@ private actor BufferedCaptionRecognizer {
 
     func accept(_ samples: [Float], final: Bool, incremental: Bool = false) async throws -> CaptionResult {
         let started = Date()
+        if model.isLive {
+            return try await stream(samples, final: final, incremental: incremental)
+        }
         let window = sampleRate * 6
         var updates: [RecognitionLine] = []
         pending.append(contentsOf: samples)
@@ -165,6 +173,59 @@ private actor BufferedCaptionRecognizer {
         return CaptionResult(text: incremental ? "" : updates.map(\.text).joined(separator: "\n"), decodeSeconds: Date().timeIntervalSince(started), lines: updates)
     }
 
+    // CrispASR maintains the acoustic cache and revises the current turn.
+    // Limit context on continuous speech and finalize at pauses when possible.
+    private func stream(_ samples: [Float], final: Bool, incremental: Bool) async throws -> CaptionResult {
+        let began = ProcessInfo.processInfo.systemUptime
+        pending.append(contentsOf: samples)
+        let step = model == .qwenLarge ? 32000 : 7680
+        var updates: [RecognitionLine] = []
+        while pending.count >= step || (final && (!pending.isEmpty || turnFrames > 0)) {
+            let count = min(step, pending.count)
+            let chunk = Array(pending.prefix(count))
+            if turnFrames == 0 && !GGUFSpeechRecognizer.audible(chunk) {
+                pending.removeFirst(count)
+                decodedSamples += count
+                await CaptureHealth.windowEvent?(.silence(frames: count))
+                continue
+            }
+            let energy = chunk.reduce(Float.zero) { $0 + $1 * $1 }
+            quietFrames = energy < Float(count) * 0.00001 ? quietFrames + count : 0
+            turnFrames += count
+            let end = (final && count == pending.count) || turnFrames >= 24 * sampleRate ||
+                (turnFrames >= 3 * sampleRate && quietFrames >= 12000)
+            await CaptureHealth.windowEvent?(.started)
+            let start = ProcessInfo.processInfo.systemUptime
+            let text = try await decoder.streamGGUF(chunk, final: end)
+            try Task.checkCancellation()
+            measuredTime += ProcessInfo.processInfo.systemUptime - start
+            measuredFrames += count
+            pending.removeFirst(count)
+            if text != partial || end {
+                if !text.isEmpty { partial = text }
+                await CaptureHealth.windowEvent?(.finished(frames: measuredFrames, seconds: measuredTime))
+                measuredFrames = 0
+                measuredTime = 0
+                if !partial.isEmpty {
+                    let line = RecognitionLine(id: "turn-\(decodedSamples)", text: partial,
+                        start: Double(decodedSamples) / 16000, end: Double(decodedSamples + turnFrames) / 16000, complete: end)
+                    if !incremental && lines.last?.id == line.id { lines.removeLast() }
+                    if !incremental { lines.append(line) }
+                    updates.append(line)
+                }
+            } else { await CaptureHealth.windowEvent?(.waiting) }
+            if end {
+                decodedSamples += turnFrames
+                turnFrames = 0
+                quietFrames = 0
+                partial = ""
+            }
+        }
+        return CaptionResult(text: incremental ? "" : lines.map(\.text).joined(separator: "\n"),
+                             decodeSeconds: ProcessInfo.processInfo.systemUptime - began,
+                             lines: incremental ? updates : lines)
+    }
+
     private func windowEnd(near limit: Int) -> Int {
         // Prefer ending at a quiet 100ms interval within the final second.
         let step = sampleRate / 10
@@ -182,10 +243,16 @@ private actor BufferedCaptionRecognizer {
         return limit
     }
 
-    func reset() {
+    func reset() async {
+        if turnFrames > 0 { await decoder.discardSpeechStream() }
         pending.removeAll(keepingCapacity: true)
         lines.removeAll(keepingCapacity: true)
         decodedSamples = 0
+        turnFrames = 0
+        quietFrames = 0
+        measuredFrames = 0
+        measuredTime = 0
+        partial = ""
     }
 }
 

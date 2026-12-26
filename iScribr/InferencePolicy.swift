@@ -38,7 +38,12 @@ enum InferencePolicy {
             (runtime == .whisper && h.desktop && work == .file ? min(8, max(2, cores / 2)) : 2)
         let base = Int32(min(cores, legacyThreads))
         let scalable = min(cores, min(h.desktop ? 8 : 4, max(2, cores / 2)))
-        let count = h.critical ? 1 : (h.constrained || !h.active || work == .live ? min(2, cores) : scalable)
+        let liveThreads = runtime == .crisp ? 4 : 2
+        let count: Int
+        if h.critical { count = 1 }
+        else if h.constrained || !h.active { count = min(2, cores) }
+        else if work == .live { count = min(liveThreads, cores) }
+        else { count = scalable }
         let cpu = ExecutionPlan(device: .cpu, threads: mode == .automatic ? Int32(count) : base)
         if runtime == .managed { return [ExecutionPlan(device: .managed, threads: 0)] }
         if runtime == .coreML {

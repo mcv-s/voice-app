@@ -91,7 +91,8 @@ for model in out:
     if model['family']=='whisper':model['detail']='Experimental and off by default. May lag and replace correct words with mistakes. Use manually or opt in under Transcription settings.'
 # Streaming exports depend on the pinned sherpa version and, for Unified,
 # a matching external encoder weight file. Refresh these packages as a unit.
-pinned_speech = {'parakeetUnifiedLive', 'nemotron35Fast', 'parakeetUltra'}
+pinned_speech = {'parakeetUnifiedLive', 'nemotron35Fast', 'parakeetUltra',
+                 'qwenLarge', 'voxtralRealtime', 'voxNexus'}
 for pinned in json.loads(catalog.read_text()):
     if pinned['id'] in pinned_speech or pinned['family'] in ('tdtCoreML', 'unifiedCoreML', 'zipformerOffline', 'waveformCTC', 'trelis', 'cachedRNNT'):
         out.append(pinned)

@@ -9,26 +9,78 @@ final class GGUFSpeechRecognizer {
         var name = [CChar](repeating: 0, count: 64)
         let count = crispasr_detect_backend_from_gguf(url.path, &name, Int32(name.count))
         let backend = count > 0 ? String(cString: name) : ""
-        guard ["cohere_v2", "cohere", "parakeet", "sensevoice"].contains(backend) else {
-            throw CaptionError.message("Choose a standalone CrispASR GGUF for Cohere, Parakeet, or SenseVoice.")
+        guard ["cohere_v2", "cohere", "parakeet", "sensevoice", "voxtral4b", "qwen3"].contains(backend) else {
+            throw CaptionError.message("Choose a standalone CrispASR GGUF for Cohere, Parakeet, SenseVoice, Qwen3-ASR or Voxtral Realtime.")
         }
         return backend
     }
 
-    init(modelURL: URL, work: InferenceWork = .file) throws {
+    init(modelURL: URL, livePlan: ExecutionPlan? = nil) throws {
         let backend = try Self.backend(for: modelURL)
-        let threads = RuntimeSelection.local(.crisp, work: work).threads
+        let threads = livePlan?.threads ?? RuntimeSelection.local(.crisp, work: .file).threads
         guard let session = crispasr_session_open_explicit(modelURL.path, backend, threads) else {
             throw CaptionError.message("The speech model could not be loaded on this device.")
         }
+        // Live windows consume text only. File transcription still needs word alignment.
+        if livePlan != nil && backend == "cohere_v2" {
+            _ = crispasr_session_set_word_timestamps(session, 0)
+        }
+        self.threadCount = threads
         self.session = session
     }
 
-    deinit { crispasr_session_close(session) }
+    // A stream borrows its parent's model. Flush on an utterance boundary,
+    // then release the cache before creating another stream or closing the model.
+    private var stream: OpaquePointer?
+    private let threadCount: Int32
+
+    deinit {
+        discardStream()
+        crispasr_session_close(session)
+    }
+
+    func discardStream() {
+        if let stream { crispasr_stream_close(stream) }
+        stream = nil
+    }
+
+    func streamText(_ samples: [Float], final: Bool) throws -> String {
+        try Task.checkCancellation()
+        if stream == nil {
+            guard !samples.isEmpty else { return "" }
+            let kind = crispasr_session_stream_kind(session)
+            guard kind == 2 || kind == 3 else { throw CaptionError.message("This model needs native streaming support.") }
+            stream = crispasr_session_stream_open(session, threadCount, 480, 24000, 0, "auto", 0)
+            // Voxtral defaults to push-to-talk and otherwise emits nothing until flush.
+            if kind == 2, let stream { crispasr_stream_set_live_decode(stream, 1) }
+        }
+        guard let stream else { throw CaptionError.message("The speech stream could not start.") }
+        defer { if final { discardStream() } }
+        if !samples.isEmpty {
+            let status = samples.withUnsafeBufferPointer {
+                crispasr_stream_feed(stream, $0.baseAddress, Int32($0.count))
+            }
+            guard status >= 0 else { throw CaptionError.message("Live speech decoding failed.") }
+        }
+        try Task.checkCancellation()
+        if final && crispasr_stream_flush(stream) < 0 {
+            throw CaptionError.message("The speech stream could not finish.")
+        }
+        // The C API returns the full current utterance, including revisions.
+        var text = [CChar](repeating: 0, count: 16384)
+        let capacity = Int32(text.count)
+        let n = crispasr_stream_get_text(stream, &text, capacity, nil, nil, nil)
+        guard n >= 0 && n < capacity else { throw CaptionError.message("Invalid streaming transcript.") }
+        return String(cString: text).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func audible(_ samples: [Float]) -> Bool {
+        samples.contains { abs($0) > 0.0003 }
+    }
 
     func transcribe(_ samples: [Float], offset: Double) throws -> [TranscriptCue] {
         try Task.checkCancellation()
-        guard samples.contains(where: { abs($0) > 0.0003 }) else { return [] }
+        guard Self.audible(samples) else { return [] }
         let result = samples.withUnsafeBufferPointer {
             crispasr_session_transcribe_lang(session, $0.baseAddress, Int32($0.count), "auto")
         }
