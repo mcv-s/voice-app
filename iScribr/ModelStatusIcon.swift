@@ -114,7 +114,6 @@ struct ModelAction: View {
     var available = true
     var installed: Bool? = nil
     var selectsMissingModel = false
-    var useLabel = "Use model"
     let action: () -> Void
 
     var body: some View {
@@ -129,7 +128,7 @@ struct ModelAction: View {
             }
             .buttonStyle(.borderless)
             .disabled(!available || !model.isSupported || library.isPending(model))
-            .accessibilityLabel(selected ? "Selected model" : (installed ?? ModelCatalog.installed(model)) || selectsMissingModel ? useLabel : "Download model")
+            .accessibilityLabel(selected ? "Selected model" : (installed ?? ModelCatalog.installed(model)) || selectsMissingModel ? "Use model" : "Download model")
             Text(model.sizeLabel).font(.caption2).foregroundStyle(.secondary)
         }.frame(width: 56)
     }

@@ -168,10 +168,17 @@ private actor BufferedCaptionRecognizer {
     private func windowEnd(near limit: Int) -> Int {
         // Prefer ending at a quiet 100ms interval within the final second.
         let step = sampleRate / 10
+        var quietest = (end: limit, energy: Float.infinity)
+        var peak: Float = 0
         for end in stride(from: limit, through: limit - sampleRate, by: -step) {
             let energy = pending[(end - step)..<end].reduce(Float(0)) { $0 + $1 * $1 } / Float(step)
             if energy < 0.00001 { return end }
+            if energy < quietest.energy { quietest = (end, energy) }
+            peak = max(peak, energy)
         }
+        // Ultra can repeat a word split by the hard cutoff. On noisy audio,
+        // prefer a 100 ms dip at least 15 dB below the loudest nearby interval.
+        if model == .parakeetUltra && quietest.energy * 32 < peak { return quietest.end }
         return limit
     }
 

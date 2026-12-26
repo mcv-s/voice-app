@@ -25,6 +25,7 @@ actor OfflineRecognizer {
     private var neuralSenseVoice: SenseVoiceNeuralRecognizer?
     private var neuralSenseVoiceFailed = false
     private var bufferedWhisper: TranscriptRefiner?
+    private var bufferedGGUF: GGUFSpeechRecognizer?
     deinit {
         if let session { SherpaOnnxDestroyOfflineRecognizer(session) }
     }
@@ -99,6 +100,15 @@ actor OfflineRecognizer {
     }
 
     func prepareBuffered(model: CaptionModel) async throws {
+        if model.spec?.family == "crispasr" {
+            let hardware = await HardwareMonitor.snapshot()
+            guard InferencePolicy.admits(bytes: model.spec?.bytes ?? 0, available: hardware.availableBytes) else {
+                throw CaptionError.message("Not enough memory to load \(model.title). Close other apps or select a smaller model.")
+            }
+            try Task.checkCancellation()
+            bufferedGGUF = try GGUFSpeechRecognizer(modelURL: ModelCatalog.file(model, role: "model"), work: .live)
+            return
+        }
         if model == .graniteTurbo, RuntimeSelection.plan?.isCoreML == true {
             _ = try await prepareGranite()
             return
@@ -123,6 +133,9 @@ actor OfflineRecognizer {
 
     func decodeBuffered(_ samples: [Float], model: CaptionModel) async throws -> String {
         try Task.checkCancellation()
+        if let bufferedGGUF {
+            return try bufferedGGUF.transcribe(samples, offset: 0).map(\.text).joined(separator: " ")
+        }
         if let bufferedWhisper {
             return try await bufferedWhisper.refine(samples: samples)
         }
@@ -218,10 +231,9 @@ actor OfflineRecognizer {
             self.session = nil
         }
         #if os(iOS) && !targetEnvironment(simulator)
-        // The INT8 Unified checkpoint peaks at roughly 1.1 GB in the CPU smoke test.
-        // Keep headroom for the app and native runtime, especially on older phones.
-        if model == .parakeetUnified, os_proc_available_memory() < 1_300_000_000 {
-            throw CaptionError.message("Parakeet Unified needs more available memory. Choose a smaller voice model on this device.")
+        // Keep headroom for the large INT8 encoders on older phones.
+        if model == .parakeetUnified || model == .parakeetUltra, os_proc_available_memory() < 1_300_000_000 {
+            throw CaptionError.message("\(model.title) needs more available memory. Choose a smaller voice model on this device.")
         }
         #endif
         guard let spec = model.spec else { throw CaptionError.message("Choose a voice model.") }

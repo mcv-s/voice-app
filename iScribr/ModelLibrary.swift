@@ -68,7 +68,6 @@ struct CaptionModel: RawRepresentable, CaseIterable, Identifiable, Codable, Hash
 
     static func linked(_ id: UUID) -> Self { Self(id: "linked-" + id.uuidString) }
     var isLinked: Bool { rawValue.hasPrefix("linked-") }
-    var isFileOnly: Bool { self == .graniteTurbo || isLinked || self == .cohereTranscribe2 || self == .cohereTranscribe2Nano }
 
     static let zipformer = Self(id: "zipformer")
     static let apple = Self(id: "apple")
@@ -82,6 +81,9 @@ struct CaptionModel: RawRepresentable, CaseIterable, Identifiable, Codable, Hash
     static let nemotron = Self(id: "nemotron")
     static let parakeet110 = Self(id: "parakeet110")
     static let parakeetUnified = Self(id: "parakeetUnified")
+    static let parakeetUnifiedLive = Self(id: "parakeetUnifiedLive")
+    static let nemotron35Fast = Self(id: "nemotron35Fast")
+    static let parakeetUltra = Self(id: "parakeetUltra")
     static let parakeetV2 = Self(id: "parakeetV2")
     static let trelis = Self(id: "trelis")
     static let graniteTurbo = Self(id: "graniteTurbo")
@@ -110,6 +112,7 @@ struct CaptionModel: RawRepresentable, CaseIterable, Identifiable, Codable, Hash
     private static let builtIn: [Self] = [
         .zipformer, .apple, .moonshineSmall, .moonshineMedium, .moonshineTiny,
         .parakeetEOU, .zipformerKroko, .fastConformer, .fastConformerCTC, .nemotron,
+        .parakeetUnifiedLive, .nemotron35Fast, .parakeetUltra,
         .parakeet110, .parakeetUnified, .parakeetV2, .parakeetV3, .parakeetRedux, .nemotronUnified, .xasr, .trelis, .graniteTurbo, .nemotron35,
         .senseVoice, .qwen, .notesAI, .notesQwenSmall, .notesQwenLarge,
         .speakers, .whisperTiny, .whisperBase, .whisperBaseFull, .whisperSmall,
@@ -975,7 +978,9 @@ extension CaptionModel {
         case .senseVoice: return URL(string: "https://github.com/handy-computer/transcribe.cpp/blob/main/docs/models/sensevoice-small.md#download")
         case .parakeetRedux: return URL(string: "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-redux-int8#evaluation")
         case .parakeetEOU: return URL(string: "https://huggingface.co/nvidia/parakeet_realtime_eou_120m-v1#performance")
-        case .parakeetUnified: return URL(string: "https://huggingface.co/nvidia/parakeet-unified-en-0.6b#asr-performance-wo-pnc")
+        case .parakeetUltra: return URL(string: "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-ultra-int8#evaluation")
+        case .nemotron35Fast: return URL(string: "https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b#performance")
+        case .parakeetUnified, .parakeetUnifiedLive: return URL(string: "https://huggingface.co/nvidia/parakeet-unified-en-0.6b#asr-performance-wo-pnc")
         case .cohereTranscribe2, .cohereTranscribe2Nano:
             return URL(string: "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano#open-asr-leaderboard")
         case .qwen: return URL(string: "https://huggingface.co/Qwen/Qwen3-ASR-0.6B/commit/bda30b99af3446a954339e28465acf530464e52e")
@@ -1002,6 +1007,7 @@ extension CaptionModel {
         case .whisperTurbo: return 7.8
         case .whisperLarge: return 7.2
         case .parakeetEOU: return 9.30 // NVIDIA reference checkpoint, 160ms streaming.
+        case .parakeetUnifiedLive: return 6.29 // NVIDIA streaming, 560 ms chunk plus 560 ms right context.
         case .parakeetUnified: return 5.91125 // NVIDIA offline scores across the eight original datasets.
         case .qwen: return 6.42
         case .cohereTranscribe2: return 4.97
@@ -1019,7 +1025,7 @@ extension CaptionModel {
         switch self {
         case .apple, .zipformer, .zipformerKroko, .fastConformer, .fastConformerCTC, .senseVoice:
             return "LibriSpeech test-clean"
-        case .parakeetRedux:
+        case .parakeetRedux, .parakeetUltra, .nemotron35Fast:
             return "FLEURS English"
         case .cohereTranscribe2, .cohereTranscribe2Nano:
             return "Open ASR English"
@@ -1037,6 +1043,8 @@ extension CaptionModel {
         case .fastConformerCTC: return 3.5
         case .senseVoice: return 3.13
         case .parakeetRedux: return 13.86
+        case .parakeetUltra: return 8.51 // sherpa-onnx INT8 English subset.
+        case .nemotron35Fast: return 8.84 // NVIDIA auto-detect, 320 ms.
         default: return referenceWER
         }
     }

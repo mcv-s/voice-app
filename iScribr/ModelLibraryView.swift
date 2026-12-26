@@ -79,8 +79,7 @@ struct ModelLibraryView: View {
                     .font(.caption).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
                 }
-                ModelAction(library: library, model: model, selected: ModelCatalog.installed(model) && selection == model,
-                            useLabel: modelUseLabel(model, choosingForUpload: uploadSelection != nil)) {
+                ModelAction(library: library, model: model, selected: ModelCatalog.installed(model) && selection == model) {
                     useOrDownload(model, store: store, library: library, pendingSelection: $pendingSelection, uploadSelection: uploadSelection)
                 }
             }
@@ -102,7 +101,7 @@ struct ModelDetailView: View {
     private func actionTitle(installed: Bool, selected: Bool) -> String {
         if selected { return "Using Model" }
         if !installed { return "Download Model" }
-        return modelUseLabel(model, choosingForUpload: uploadSelection != nil)
+        return "Use model"
     }
 
     var body: some View {
@@ -165,10 +164,6 @@ struct ModelDetailView: View {
     }
 }
 
-private func modelUseLabel(_ model: CaptionModel, choosingForUpload: Bool) -> String {
-    !AppLayout.isDesktop && !choosingForUpload && model.isFileOnly ? "Use for uploads" : "Use model"
-}
-
 @MainActor
 private func useOrDownload(_ model: CaptionModel, store: VoiceStore, library: ModelLibrary, pendingSelection: Binding<CaptionModel?>, uploadSelection: Binding<CaptionModel>?) {
     if !ModelCatalog.installed(model) {
@@ -176,7 +171,7 @@ private func useOrDownload(_ model: CaptionModel, store: VoiceStore, library: Mo
     } else if let uploadSelection {
         if uploadSelection.wrappedValue != model { uploadSelection.wrappedValue = model }
     } else if model != (model.isNotesAI ? store.notesAISettings.selectedModel : store.currentSpeechModel) {
-        if !AppLayout.isDesktop && model.isSpeechModel && !model.isLive && !model.isFileOnly {
+        if !AppLayout.isDesktop && model.isSpeechModel && !model.isLive {
             pendingSelection.wrappedValue = model
         } else {
             store.selectModel(model)

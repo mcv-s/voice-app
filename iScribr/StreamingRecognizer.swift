@@ -39,7 +39,12 @@ actor StreamingRecognizer {
         }
         if let stream { SherpaOnnxDestroyOnlineStream(stream) }
         stream = SherpaOnnxCreateOnlineStream(recognizer)
-        guard stream != nil else { throw CaptionError.message("Couldn't create the caption stream.") }
+        guard let stream else { throw CaptionError.message("Couldn't create the caption stream.") }
+        if model == .nemotron35Fast {
+            SherpaOnnxOnlineStreamSetOption(stream, "language", "auto")
+            // Endpoint resets should clear the text, but keep acoustic context for the next words.
+            SherpaOnnxOnlineStreamSetOption(stream, "keep_encoder_states", "1")
+        }
         committed = []; segment = 0; lastPartial = ""; finished = false; acceptedFrames = 0; segmentStart = 0
     }
 
@@ -47,7 +52,12 @@ actor StreamingRecognizer {
         // A live stream can outlive the foreground. Restrict the ONNX provider
         // to CPU + ANE so screen lock never requires a GPU-backed session.
         let config = Bundle.main.url(forResource: "SherpaLive", withExtension: "txt")
-        let plan = InferencePolicy.liveSherpa(on: await HardwareMonitor.snapshot(),
+        let hardware = await HardwareMonitor.snapshot()
+        if model == .parakeetUnifiedLive || model == .nemotron35Fast,
+           let available = hardware.availableBytes, available < 1_300_000_000 {
+            throw CaptionError.message("Not enough available memory for \(model.title). Close other apps or choose a smaller model.")
+        }
+        let plan = InferencePolicy.liveSherpa(on: hardware,
             verified: RuntimeSelection.coreMLProvider && config != nil, mode: RuntimeSelection.mode)
         var selected = plan
         if plan.device == .coreMLProvider, let config {
@@ -87,7 +97,8 @@ actor StreamingRecognizer {
         config.max_active_paths = 4
         config.enable_endpoint = 1
         config.rule1_min_trailing_silence = 2.4
-        config.rule2_min_trailing_silence = 0.8
+        // The multilingual decoder can still be emitting words during a short pause.
+        config.rule2_min_trailing_silence = model == .nemotron35Fast ? 1.5 : 0.8
         config.rule3_min_utterance_length = 30
         recognizer = SherpaOnnxCreateOnlineRecognizer(&config)
         if recognizer == nil && plan.device == .coreMLProvider { throw RetryOnCPU() }

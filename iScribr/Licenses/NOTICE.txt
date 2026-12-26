@@ -13,3 +13,11 @@ GraniteEncoder.graph is a modification of the masked 8-bit conversion by swayneh
 iScribr shortened the time dimensions and position constants to 1,024 frames. The paired weights are downloaded separately.
 https://huggingface.co/swaynehales/granite-speech-5.0-470m-turboctc-coreml-masked-8bit
 https://huggingface.co/Trelis/streaming-transcription-1-GGUF
+
+Optional sherpa-onnx INT8 conversions, downloaded separately:
+NVIDIA Parakeet Unified (NVIDIA Open Model License) https://huggingface.co/nvidia/parakeet-unified-en-0.6b
+NVIDIA Nemotron 3.5 ASR Streaming (OpenMDW-1.1) https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b
+Moondream Parakeet Ultra, fine-tuned from NVIDIA Parakeet TDT v3 (CC BY 4.0)
+https://huggingface.co/moondream/parakeet-ultra
+https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-ultra-int8
+https://creativecommons.org/licenses/by/4.0/

@@ -36,13 +36,14 @@ extension VoiceStore {
                 let samples = Array(UnsafeBufferPointer(start: buffer.floatChannelData![0], count: Int(buffer.frameLength)))
                 status = "Testing " + model.title
                 let load = Date()
-                if model.isFileOnly {
+                let buffered = args.contains("--buffered-captions")
+                if !buffered && (model == .graniteTurbo || model.spec?.family == "crispasr") {
                     let result = try await FileTranscriber().transcribe(fixture, model: model) { _, _ in }
                     report["decode_seconds"] = Date().timeIntervalSince(load)
                     report["text"] = result.text
                     report["aligned_words"] = result.cues.flatMap { $0.words ?? [] }.count
                     report["passed"] = !result.text.isEmpty
-                } else if model.isLive || args.contains("--buffered-captions") {
+                } else if model.isLive || buffered {
                     let engine = CaptionEngine()
                     try await engine.start(model: model)
                     report["load_seconds"] = Date().timeIntervalSince(load)

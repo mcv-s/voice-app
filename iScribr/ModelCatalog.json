@@ -1805,5 +1805,145 @@
         "checksumType": "sha256"
       }
     ]
+  },
+  {
+    "id": "parakeetUnifiedLive",
+    "title": "Parakeet Unified Streaming",
+    "family": "transducer",
+    "live": true,
+    "detail": "English. Updates every 560 ms with 560 ms of lookahead. High memory use.",
+    "featureDim": 128,
+    "source": "https://huggingface.co/nvidia/parakeet-unified-en-0.6b",
+    "license": "NVIDIA Open Model License",
+    "files": [
+      {
+        "role": "decoder",
+        "path": "decoder.int8.onnx",
+        "url": "https://huggingface.co/csukuangfj2/sherpa-onnx-nemo-parakeet-unified-en-0.6b-int8-streaming-1120ms/resolve/b70a4cc169cf9608cb82019fb3bba10da3f3ce7c/decoder.int8.onnx",
+        "size": 7257777,
+        "checksum": "34fea72425d2506600772ba191a6d3f99c0710abdb68d9a3dc89fa8cb2aa473a",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "encoder",
+        "path": "encoder.int8.onnx",
+        "url": "https://huggingface.co/csukuangfj2/sherpa-onnx-nemo-parakeet-unified-en-0.6b-int8-streaming-1120ms/resolve/b70a4cc169cf9608cb82019fb3bba10da3f3ce7c/encoder.int8.onnx",
+        "size": 42579500,
+        "checksum": "dc6aec19325325e5074fd7981855b21738832a75d59370b29227bb502804c609",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "encoderWeights",
+        "path": "encoder.int8.weights",
+        "url": "https://huggingface.co/csukuangfj2/sherpa-onnx-nemo-parakeet-unified-en-0.6b-int8-streaming-1120ms/resolve/b70a4cc169cf9608cb82019fb3bba10da3f3ce7c/encoder.int8.weights",
+        "size": 611491584,
+        "checksum": "aa6a09d9d6d40f7a10806b3ca7601216ad961f6a4ce531546535a22a7b904b41",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "joiner",
+        "path": "joiner.int8.onnx",
+        "url": "https://huggingface.co/csukuangfj2/sherpa-onnx-nemo-parakeet-unified-en-0.6b-int8-streaming-1120ms/resolve/b70a4cc169cf9608cb82019fb3bba10da3f3ce7c/joiner.int8.onnx",
+        "size": 1735860,
+        "checksum": "869f43f7d24595c55581ad3bf249a935fb8a71389fbdaa7504b9f46f93140f8a",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "tokens",
+        "path": "tokens.txt",
+        "url": "https://huggingface.co/csukuangfj2/sherpa-onnx-nemo-parakeet-unified-en-0.6b-int8-streaming-1120ms/resolve/b70a4cc169cf9608cb82019fb3bba10da3f3ce7c/tokens.txt",
+        "size": 8952,
+        "checksum": "dc0b4584ab2e4ddbf888425c076c61b736e7356a015250db7d307e6f1a8188ff",
+        "checksumType": "sha256"
+      }
+    ]
+  },
+  {
+    "id": "nemotron35Fast",
+    "title": "Nemotron 3.5 Streaming · 320 ms",
+    "family": "transducer",
+    "live": true,
+    "detail": "Multilingual INT8 streaming with automatic language detection and 320 ms audio chunks.",
+    "featureDim": 128,
+    "source": "https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b",
+    "license": "OpenMDW-1.1",
+    "files": [
+      {
+        "role": "decoder",
+        "path": "decoder.int8.onnx",
+        "url": "https://huggingface.co/csukuangfj2/sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-320ms-int8-2026-06-11/resolve/424ce58898995b713f84341f2e1492f9207a26aa/decoder.int8.onnx",
+        "size": 14978075,
+        "checksum": "19f9c98fc6d0a2c33a65a43b36fdb2e914c26c0aa9764be3aebc502a1e982fb0",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "encoder",
+        "path": "encoder.int8.onnx",
+        "url": "https://huggingface.co/csukuangfj2/sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-320ms-int8-2026-06-11/resolve/424ce58898995b713f84341f2e1492f9207a26aa/encoder.int8.onnx",
+        "size": 657601518,
+        "checksum": "f79c3fcc149f268b54b7d5754bdc2ba5c47c16b1fc70d15728a56f6efbf60ca5",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "joiner",
+        "path": "joiner.int8.onnx",
+        "url": "https://huggingface.co/csukuangfj2/sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-320ms-int8-2026-06-11/resolve/424ce58898995b713f84341f2e1492f9207a26aa/joiner.int8.onnx",
+        "size": 9504438,
+        "checksum": "4101c7c679a0bc30483794b27a059e34e79232aa2068d78d51231a22c8b0d7ce",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "tokens",
+        "path": "tokens.txt",
+        "url": "https://huggingface.co/csukuangfj2/sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-320ms-int8-2026-06-11/resolve/424ce58898995b713f84341f2e1492f9207a26aa/tokens.txt",
+        "size": 131440,
+        "checksum": "729cc103155bafa785f9cd45746cd41cabe97eab7182fc04d594129587958f8a",
+        "checksumType": "sha256"
+      }
+    ]
+  },
+  {
+    "id": "parakeetUltra",
+    "title": "Parakeet Ultra",
+    "family": "offlineTransducer",
+    "live": false,
+    "detail": "Moondream’s model for 25 languages. Live captions update about every six seconds.",
+    "featureDim": 128,
+    "source": "https://huggingface.co/moondream/parakeet-ultra",
+    "license": "CC BY 4.0",
+    "files": [
+      {
+        "role": "decoder",
+        "path": "decoder.int8.onnx",
+        "url": "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-ultra-int8/resolve/4b0343cafa24552cee726dedd0c36d7aaf97d87d/decoder.int8.onnx",
+        "size": 11845274,
+        "checksum": "1fab98fe6c12aded87d2da66272cc9e148d0a0044ce3850a12fe56302ec4a922",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "encoder",
+        "path": "encoder.int8.onnx",
+        "url": "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-ultra-int8/resolve/4b0343cafa24552cee726dedd0c36d7aaf97d87d/encoder.int8.onnx",
+        "size": 653312951,
+        "checksum": "11c856ea0e80397aeff33bdb14ff80e7adf67d331da1797626a9c57b16aa1250",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "joiner",
+        "path": "joiner.int8.onnx",
+        "url": "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-ultra-int8/resolve/4b0343cafa24552cee726dedd0c36d7aaf97d87d/joiner.int8.onnx",
+        "size": 6355277,
+        "checksum": "8a71aaccfdba3d451775507a889afd2257d2e754463fd81095a8c8f290f924c2",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "tokens",
+        "path": "tokens.txt",
+        "url": "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-ultra-int8/resolve/4b0343cafa24552cee726dedd0c36d7aaf97d87d/tokens.txt",
+        "size": 93939,
+        "checksum": "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
+        "checksumType": "sha256"
+      }
+    ]
   }
 ]

@@ -1,7 +1,7 @@
 import Foundation
 import crispasr
 
-// File inference runs on FileTranscriber's actor. Keep the session local to that pass.
+// Each file pass or live recording owns its session on the corresponding decoder actor.
 final class GGUFSpeechRecognizer {
     private let session: OpaquePointer
 
@@ -15,9 +15,9 @@ final class GGUFSpeechRecognizer {
         return backend
     }
 
-    init(modelURL: URL) throws {
+    init(modelURL: URL, work: InferenceWork = .file) throws {
         let backend = try Self.backend(for: modelURL)
-        let threads = RuntimeSelection.local(.crisp, work: .file).threads
+        let threads = RuntimeSelection.local(.crisp, work: work).threads
         guard let session = crispasr_session_open_explicit(modelURL.path, backend, threads) else {
             throw CaptionError.message("The speech model could not be loaded on this device.")
         }

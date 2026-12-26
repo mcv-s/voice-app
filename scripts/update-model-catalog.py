@@ -89,9 +89,11 @@ if speaker_manifest.exists():
     out.append(dict(id='speakers',title='Speaker detection · Beta',family='diarization',live=False,detail='Local speaker identification for Moonshine. Experimental.',featureDim=0,source='https://github.com/moonshine-ai/moonshine',license='See model card',files=speaker_files))
 for model in out:
     if model['family']=='whisper':model['detail']='Experimental and off by default. May lag and replace correct words with mistakes. Use manually or opt in under Transcription settings.'
-# Keep verified Apple graph bundles pinned independently of ONNX refreshes.
+# Streaming exports depend on the pinned sherpa version and, for Unified,
+# a matching external encoder weight file. Refresh these packages as a unit.
+pinned_speech = {'parakeetUnifiedLive', 'nemotron35Fast', 'parakeetUltra'}
 for pinned in json.loads(catalog.read_text()):
-    if pinned['family'] in ('tdtCoreML', 'unifiedCoreML', 'zipformerOffline', 'waveformCTC', 'trelis', 'cachedRNNT'):
+    if pinned['id'] in pinned_speech or pinned['family'] in ('tdtCoreML', 'unifiedCoreML', 'zipformerOffline', 'waveformCTC', 'trelis', 'cachedRNNT'):
         out.append(pinned)
 (ROOT/'iScribr/ModelCatalog.json').write_text(json.dumps(out,indent=2)+'\n')
 print('Wrote',len(out),'models')

@@ -62,7 +62,7 @@ final class VoiceStore: ObservableObject {
         didSet { UserDefaults.standard.set(selectedModel.rawValue, forKey: "captionModel") }
     }
     var recordingModel: CaptionModel? {
-        guard selectedModel.isSpeechModel, !selectedModel.isFileOnly, selectedModel.isSupported, ModelCatalog.installed(selectedModel) else { return nil }
+        guard selectedModel.isSpeechModel, selectedModel.isSupported, ModelCatalog.installed(selectedModel) else { return nil }
         return selectedModel
     }
     let models = ModelLibrary()
@@ -608,7 +608,7 @@ final class VoiceStore: ObservableObject {
         guard ModelCatalog.installed(model), model.isSupported, model != .speakers else { return }
         if model.isNotesAI {
             notesAISettings.selectedModel = model
-        } else if !AppLayout.isDesktop && !model.isFileOnly {
+        } else if !AppLayout.isDesktop {
             selectRecordingModel(model)
             return
         } else {
@@ -619,7 +619,7 @@ final class VoiceStore: ObservableObject {
     }
 
     func selectRecordingModel(_ model: CaptionModel) {
-        guard model.isSpeechModel, !model.isFileOnly, model.isSupported, ModelCatalog.installed(model) else { return }
+        guard model.isSpeechModel, model.isSupported, ModelCatalog.installed(model) else { return }
         selectedModel = model
         models.prepareNeuralEngine(for: model)
         models.notice(recording || busy ? "Model selected. This choice applies to the next recording." : "Model is selected.")
@@ -905,8 +905,8 @@ final class VoiceStore: ObservableObject {
     func removeModel(_ model: CaptionModel) {
         guard model != .apple else { models.report("Apple manages its speech files in iOS Settings."); return }
         guard !modelInUse(model), models.downloading != model else { models.report("This model is in use. Wait for processing to finish before removing it."); return }
-        if model.isSpeechModel && !model.isFileOnly {
-            let alternatives = CaptionModel.speechModels.filter { !$0.isFileOnly && $0 != model && $0 != .apple && $0.isSupported && ModelCatalog.installed($0) }
+        if model.isSpeechModel {
+            let alternatives = CaptionModel.speechModels.filter { $0 != model && $0 != .apple && $0.isSupported && ModelCatalog.installed($0) }
             guard let fallback = alternatives.first else {
                 models.report("Download another voice model before removing your only downloaded voice model.")
                 return
