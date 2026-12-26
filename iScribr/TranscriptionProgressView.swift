@@ -4,7 +4,7 @@ struct ProfanityFilterSetting: View {
     @AppStorage(ProfanityFilter.key) private var enabled = ProfanityFilter.defaultEnabled
 
     var body: some View {
-        Toggle("Profanity filter", isOn: $enabled)
+        Toggle("Filter curse words", isOn: $enabled)
         Text(verbatim: "Replace common English swear words with **** in captions, transcripts, copies and text exports. Audio and original transcripts in your library and iCloud stay unchanged.")
             .font(.footnote).foregroundStyle(.secondary)
     }
