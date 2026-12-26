@@ -1991,33 +1991,33 @@
       {
         "role": "Encoder.mlmodelc/analytics/coremldata.bin",
         "path": "Encoder.mlmodelc/analytics/coremldata.bin",
-        "url": "https://huggingface.co/FluidInference/phonon-2-coreml/resolve/1702fc22e76f203d5ca464cd5d3ef130a45ce2c0/Encoder.mlmodelc/analytics/coremldata.bin",
+        "url": "https://huggingface.co/FluidInference/phonon-2-coreml/resolve/1702fc22e76f203d5ca464cd5d3ef130a45ce2c0/Encoder_lut6.mlmodelc/analytics/coremldata.bin",
         "size": 243,
-        "checksum": "3d674b78b1a6916586611089d7ac80b4d20d94f691c0497f92b2a58339c5a0e2",
+        "checksum": "bc0cc104cf4ae27b72a8fe7c68e40661836b6dd08239e3db0586b17213bf7484",
         "checksumType": "sha256"
       },
       {
         "role": "Encoder.mlmodelc/coremldata.bin",
         "path": "Encoder.mlmodelc/coremldata.bin",
-        "url": "https://huggingface.co/FluidInference/phonon-2-coreml/resolve/1702fc22e76f203d5ca464cd5d3ef130a45ce2c0/Encoder.mlmodelc/coremldata.bin",
-        "size": 500,
-        "checksum": "4b661445d3e93201e3d70d616eaa9f061117a4ee1e4a6191d18a23dc23068b84",
+        "url": "https://huggingface.co/FluidInference/phonon-2-coreml/resolve/1702fc22e76f203d5ca464cd5d3ef130a45ce2c0/Encoder_lut6.mlmodelc/coremldata.bin",
+        "size": 528,
+        "checksum": "d82b3dca2026a5535c20f1f6fca2f16597300af4e21846def3cf55154f6d791a",
         "checksumType": "sha256"
       },
       {
         "role": "Encoder.mlmodelc/model.mil",
         "path": "Encoder.mlmodelc/model.mil",
-        "url": "https://huggingface.co/FluidInference/phonon-2-coreml/resolve/1702fc22e76f203d5ca464cd5d3ef130a45ce2c0/Encoder.mlmodelc/model.mil",
-        "size": 2734921,
-        "checksum": "b8954fb3ef2fedcb9ce01c67f0490cfd905b79862a33912dea12100cd24a5170",
+        "url": "https://huggingface.co/FluidInference/phonon-2-coreml/resolve/1702fc22e76f203d5ca464cd5d3ef130a45ce2c0/Encoder_lut6.mlmodelc/model.mil",
+        "size": 864769,
+        "checksum": "a9b56189ff2663ad4bd0e98e319a26d672b09f555f2796b89b1d3f4e978e0536",
         "checksumType": "sha256"
       },
       {
         "role": "Encoder.mlmodelc/weights/weight.bin",
         "path": "Encoder.mlmodelc/weights/weight.bin",
-        "url": "https://huggingface.co/FluidInference/phonon-2-coreml/resolve/1702fc22e76f203d5ca464cd5d3ef130a45ce2c0/Encoder.mlmodelc/weights/weight.bin",
-        "size": 338391488,
-        "checksum": "d6a51593fc07b3c81989d5f871f687e78c52998aae0b06d000faced47313edb0",
+        "url": "https://huggingface.co/FluidInference/phonon-2-coreml/resolve/1702fc22e76f203d5ca464cd5d3ef130a45ce2c0/Encoder_lut6.mlmodelc/weights/weight.bin",
+        "size": 469043456,
+        "checksum": "9f14749ad954661a2f82365e8e21fff44a1f3fe00b2620669718ee57a501403d",
         "checksumType": "sha256"
       },
       {

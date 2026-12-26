@@ -340,7 +340,6 @@ final class NativeTransducer {
     private let tokenizer: Tokenizer
     private let decoder: RnntDecoder
     private let preprocessor: MLModel?
-    private let phonon: Bool
     private var pendingAccelerator: EncoderLoad<MLModel>?
     private var liveCapture = false
     private let encoderURL: URL
@@ -360,7 +359,6 @@ final class NativeTransducer {
         waveform = tdt
         self.streaming = streaming
         let name = streaming ? "nemotron_unified_encoder_streaming_70_2_5_int8" : "nemotron_unified_encoder_int8"
-        phonon = model == .phonon2
         let separate = model.usesSeparateEncoder
         let encoderName = separate ? "Encoder" : (tdt ? "MelEncoder" : name)
         encoderURL = root.appendingPathComponent(encoderName + ".mlmodelc")
@@ -428,7 +426,7 @@ final class NativeTransducer {
         }
         let url = ModelCatalog.directory(model).appendingPathComponent("Encoder.mlmodelc")
         guard selection?.url != url else { return }
-        let load = startLoad(url: url, phonon: model == .phonon2, units: .cpuAndNeuralEngine)
+        let load = startLoad(url: url, units: .cpuAndNeuralEngine)
         selection = (url, load)
         Task { @MainActor [weak load] in
             try? await Task.sleep(nanoseconds: 120_000_000_000)
@@ -442,22 +440,19 @@ final class NativeTransducer {
         return selection?.load
     }
 
-    private static func configuration(phonon: Bool, units: MLComputeUnits) throws -> MLModelConfiguration {
+    // Phonon-2 uses the single-function dense LUT6 encoder. Its default
+    // input matches the preprocessor's padded 1 x 128 x 1501 tensor.
+    private static func configuration(units: MLComputeUnits) -> MLModelConfiguration {
         let config = MLModelConfiguration()
         config.computeUnits = units
-        if phonon {
-            guard #available(iOS 18, macOS 15, *) else { throw CaptionError.message("Phonon-2 requires iOS 18 or macOS 15.") }
-            // Match the preprocessor's padded 1 x 128 x 1501 tensor.
-            config.functionName = "enc_15000ms"
-        }
         return config
     }
 
     @MainActor private static let pendingLoads = PendingEncoderLoads<MLModel>()
 
-    @MainActor private static func startLoad(url: URL, phonon: Bool, units: MLComputeUnits) -> EncoderLoad<MLModel> {
+    @MainActor private static func startLoad(url: URL, units: MLComputeUnits) -> EncoderLoad<MLModel> {
         pendingLoads.start(url: url, configuration: Int(units.rawValue)) {
-            let config = try configuration(phonon: phonon, units: units)
+            let config = configuration(units: units)
             return try await MLModel.load(contentsOf: url, configuration: config)
         }
     }
@@ -470,7 +465,7 @@ final class NativeTransducer {
         let accelerated = requested == .cpuAndNeuralEngine
         let load: EncoderLoad<MLModel>
         if accelerated, let prefetched { load = prefetched }
-        else { load = await Self.startLoad(url: encoderURL, phonon: phonon, units: requested) }
+        else { load = await Self.startLoad(url: encoderURL, units: requested) }
         #if os(iOS)
         if CaptureHealth.windowEvent != nil { PerformanceTrace.shared.encoder(requested, fallback: false) }
         #endif
@@ -487,7 +482,7 @@ final class NativeTransducer {
             #if os(iOS)
             if CaptureHealth.windowEvent != nil { PerformanceTrace.shared.preparingCPUBackup() }
             #endif
-            return await Self.startLoad(url: self.encoderURL, phonon: self.phonon, units: .cpuOnly)
+            return await Self.startLoad(url: self.encoderURL, units: .cpuOnly)
         }
         try Task.checkCancellation()
         encoder = loaded.value
@@ -502,7 +497,7 @@ final class NativeTransducer {
 
     private func predict(_ input: MLFeatureProvider, units requested: MLComputeUnits) throws -> MLFeatureProvider {
         if encoder == nil || units != requested {
-            let config = try Self.configuration(phonon: phonon, units: requested)
+            let config = Self.configuration(units: requested)
             encoder = nil
             encoder = try MLModel(contentsOf: encoderURL, configuration: config)
             units = requested
