@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 /// The same download/use symbols on iPhone and Mac, in every model picker.
@@ -205,52 +206,106 @@ struct ModelRatings: View {
     }
 }
 
+@MainActor
+private final class ModelRatingSync: ObservableObject {
+    static let shared = ModelRatingSync()
+
+    private static let ratingPrefix = "personalModelRating-"
+    private static let importedPrefix = "imported-"
+    private static let migrationKey = "didImportPersonalModelRatingsIntoICloud"
+    private let cloud = NSUbiquitousKeyValueStore.default
+    private var observer: AnyCancellable?
+    @Published private var values: [String: Int] = [:]
+
+    let hasLocalCloudStore: Bool
+
+    private init() {
+        hasLocalCloudStore = cloud.synchronize()
+        observer = NotificationCenter.default.publisher(for: NSUbiquitousKeyValueStore.didChangeExternallyNotification, object: cloud)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.reload() }
+        if hasLocalCloudStore { importLocalRatings() }
+        reload()
+    }
+
+    func rating(for key: String) -> Int? {
+        values[key] ?? values[Self.importedPrefix + key]
+    }
+
+    func setRating(_ rating: Int, for key: String) {
+        // Store zero as an explicit clear so an imported rating cannot reappear.
+        cloud.set(Int64(rating), forKey: key)
+        values[key] = rating
+    }
+
+    private func reload() {
+        values = cloud.dictionaryRepresentation.compactMapValues { raw in
+            guard let rating = raw as? Int, (0...5).contains(rating) else { return nil }
+            return rating
+        }
+    }
+
+    private func importLocalRatings() {
+        let defaults = UserDefaults.standard
+        guard !defaults.bool(forKey: Self.migrationKey) else { return }
+        for (key, raw) in defaults.dictionaryRepresentation() where key.hasPrefix(Self.ratingPrefix) {
+            guard let rating = raw as? Int, (1...5).contains(rating) else { continue }
+            let importedKey = Self.importedPrefix + key
+            // An initial iCloud download may still be in progress. Imported values use
+            // a fallback key so existing cloud ratings and explicit clears take precedence.
+            if cloud.object(forKey: key) == nil, cloud.object(forKey: importedKey) == nil {
+                cloud.set(Int64(rating), forKey: importedKey)
+            }
+        }
+        defaults.set(true, forKey: Self.migrationKey)
+    }
+}
+
 struct PersonalModelRating: View {
-    @AppStorage private var rating: Int
+    @ObservedObject private var sync = ModelRatingSync.shared
+    @AppStorage private var localRating: Int
+    private let key: String
     private let editable: Bool
+    private var rating: Int { sync.rating(for: key) ?? localRating }
 
     init(model: CaptionModel, editable: Bool = false) {
-        _rating = AppStorage(wrappedValue: 0, model.personalRatingKey)
+        let key = model.personalRatingKey
+        self.key = key
+        _localRating = AppStorage(wrappedValue: 0, key)
         self.editable = editable
     }
 
     var body: some View {
         if editable {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text("Your rating")
-                    Spacer()
-                    if rating > 0 {
-                        Button("Clear") { rating = 0 }
-                            .accessibilityLabel("Clear your rating")
+            HStack(spacing: 0) {
+                ForEach(1...5, id: \.self) { value in
+                    Button {
+                        let updatedRating = value == rating ? 0 : value
+                        if !sync.hasLocalCloudStore { localRating = updatedRating }
+                        sync.setRating(updatedRating, for: key)
+                    } label: {
+                        Image(systemName: value <= rating ? "star.fill" : "star")
+                            .font(.title2)
+                            .foregroundColor(value <= rating ? VoiceTheme.accent : .secondary)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
+                    .accessibilityLabel(value == 1 ? "1 star" : "\(value) stars")
+                    .accessibilityHint(rating == value ? "Activate again to clear the rating." : "")
+                    .accessibilityAddTraits(rating == value ? .isSelected : [])
                 }
-                HStack(spacing: 0) {
-                    ForEach(1...5, id: \.self) { value in
-                        Button {
-                            rating = value
-                        } label: {
-                            Image(systemName: value <= rating ? "star.fill" : "star")
-                                .font(.title2)
-                                .foregroundColor(value <= rating ? VoiceTheme.accent : .secondary)
-                                .frame(maxWidth: .infinity, minHeight: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .accessibilityLabel(value == 1 ? "1 star" : "\(value) stars")
-                        .accessibilityAddTraits(rating == value ? .isSelected : [])
-                    }
-                }.frame(maxWidth: 240)
-            }.buttonStyle(.borderless)
+            }
+            .frame(maxWidth: 240)
+            .buttonStyle(.borderless)
         } else if rating > 0 {
             HStack(spacing: 3) {
-                Text("Your rating")
                 ForEach(1...5, id: \.self) { value in
                     Image(systemName: value <= rating ? "star.fill" : "star")
                 }
             }
             .font(.caption)
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Your rating")
+            .accessibilityLabel("Rating")
             .accessibilityValue("\(rating) out of 5")
         }
     }
