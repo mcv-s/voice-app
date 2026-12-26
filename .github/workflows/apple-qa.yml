@@ -13,8 +13,9 @@ concurrency:
 
 jobs:
   speech:
-    # Keep the same Xcode while using the newer Apple silicon runner image.
-    runs-on: macos-26
+    # Retry on the other standard Apple silicon pool if a queue expires.
+    # Both images use the same pinned compiler, fixtures and speech checks.
+    runs-on: ${{ github.run_attempt == '2' && 'macos-26' || 'macos-15' }}
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
     timeout-minutes: 30
