@@ -1,7 +1,7 @@
 import Foundation
 
 enum InferenceWork: String, Codable, Sendable { case live, file, notes }
-enum InferenceRuntime: String, Codable, Sendable { case sherpa, waveform, coreML, whisper, llama, crisp, managed }
+enum InferenceRuntime: String, Codable, Sendable { case sherpa, waveform, trelis, coreML, whisper, llama, crisp, managed }
 enum ExecutionDevice: String, Codable, Sendable { case cpu, metal, neuralAndCPU, gpuAndCPU, all, coreMLProvider, managed }
 enum InferenceMode: String, Sendable { case legacy, observe, automatic }
 
@@ -22,6 +22,7 @@ struct ResourceSnapshot: Sendable {
 struct ExecutionPlan: Equatable, Codable, Sendable {
     var device: ExecutionDevice
     var threads: Int32
+    var isCoreML: Bool { device == .neuralAndCPU || device == .gpuAndCPU || device == .all }
     var useGPU: Bool { device == .metal }
     var provider: String { device == .coreMLProvider ? "coreml" : "cpu" }
     var cpuFallback: Self { Self(device: .cpu, threads: max(1, min(2, threads))) }
@@ -31,7 +32,7 @@ struct ExecutionPlan: Equatable, Codable, Sendable {
 /// generations or changes to model weights, search width or subtitle alignment.
 enum InferencePolicy {
     static func candidates(_ runtime: InferenceRuntime, work: InferenceWork, on h: ResourceSnapshot,
-                           coreMLProvider: Bool = false, mode: InferenceMode = .automatic) -> [ExecutionPlan] {
+                           coreMLProvider: Bool = false, waveformEncoder: Bool = false, mode: InferenceMode = .automatic) -> [ExecutionPlan] {
         let cores = max(1, h.cores)
         let legacyThreads = runtime == .crisp ? min(6, cores) :
             (runtime == .whisper && h.desktop && work == .file ? min(8, max(2, cores / 2)) : 2)
@@ -61,6 +62,16 @@ enum InferencePolicy {
             // A continuous microphone stream must survive a screen lock.
             if runtime == .whisper && h.metal && (h.desktop || work == .file) {
                 result.insert(ExecutionPlan(device: .metal, threads: base), at: 0)
+            }
+            if runtime == .waveform && waveformEncoder && work == .file {
+                if h.neural { result.append(ExecutionPlan(device: .neuralAndCPU, threads: 0)) }
+                if h.metal {
+                    result.append(ExecutionPlan(device: .gpuAndCPU, threads: 0))
+                    result.append(ExecutionPlan(device: .all, threads: 0))
+                }
+            }
+            if runtime == .trelis && h.metal && work == .file {
+                result.append(ExecutionPlan(device: .metal, threads: base))
             }
             if runtime == .llama && h.metal && work == .notes {
                 result.insert(ExecutionPlan(device: .metal, threads: cpu.threads), at: 0)
@@ -112,6 +123,7 @@ struct RecoveryInterval: Sendable {
 }
 
 struct Calibration: Codable, Sendable {
+    var plannedOperations: [String: String]?
     private var serialPlans: [String: Bool]?
 
     mutating func comparePreparation(for plan: ExecutionPlan, serial: [Double], overlapped: [Double],

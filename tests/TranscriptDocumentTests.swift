@@ -2,7 +2,35 @@ import Foundation
 
 @main
 struct TranscriptDocumentTests {
+    static func testFilteredEdits() {
+        let words = [TranscriptWord(start: 0, end: 1, text: "Bollocks"),
+                     TranscriptWord(start: 1, end: 2, text: "again")]
+        let cue = TranscriptCue(start: 0, end: 2, text: "Bollocks again", words: words)
+        let raw = "😀 Bollocks again\nAss and bullshit."
+        var doc = TranscriptDocument(text: raw, cues: [cue, TranscriptCue(start: 2, end: 4, text: "Ass and bullshit.")], filter: true)
+        precondition(doc.displayedText == "😀 **** again\n**** and ****.")
+        precondition(doc.text == raw && doc.cues.first == cue)
+        precondition((doc.displayedText as NSString).substring(with: doc.activeRange(at: 0.5)!) == "****")
+        precondition((doc.displayedText as NSString).substring(with: doc.activeRange(at: 1.5)!) == "again")
+        doc.replace((doc.displayedText as NSString).range(of: "and"), with: "or maybe")
+        precondition(doc.text == "😀 Bollocks again\nAss or maybe bullshit." && doc.cues.first == cue)
+        doc.replace((doc.displayedText as NSString).range(of: "****"), with: "Sorry")
+        precondition(doc.cues.first?.words == nil && doc.cues.first?.text == "Sorry again")
+        doc.reconcile("😀 Sorry again\n**** or maybe ****!")
+        precondition(doc.text == "😀 Sorry again\nAss or maybe bullshit!")
+        doc.setFilter(false)
+        precondition(doc.displayedText == doc.text)
+        doc.setFilter(true)
+        doc.replace((doc.displayedText as NSString).range(of: "**** or maybe ****"), with: "fine")
+        precondition(doc.text == "😀 Sorry again\nfine!" && doc.displayedText == doc.text)
+        var partial = TranscriptDocument(text: "ass and bollocks", cues: [], filter: true)
+        partial.replace(NSRange(location: 2, length: 1), with: "x")
+        precondition(partial.text == "**x* and bollocks" && partial.displayedText == "**x* and ****")
+        print("PASS reversible masks, playback offsets, edits before, across and inside masks, and untouched timings")
+    }
+
     static func main() throws {
+        testFilteredEdits()
         let cues = [TranscriptCue(start: 0, end: 3, text: "First phrase.", speaker: 1),
                     TranscriptCue(start: 4, end: 7, text: "Second phrase."),
                     TranscriptCue(start: 8, end: 11, text: "Last phrase.")]

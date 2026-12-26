@@ -34,7 +34,7 @@ struct CopyTextButton: View {
 
     var body: some View {
         Button {
-            UIPasteboard.general.string = readText(); copied = true; reset?.cancel()
+            UIPasteboard.general.string = ProfanityFilter.apply(readText()); copied = true; reset?.cancel()
             reset = Task { try? await Task.sleep(nanoseconds: 1_500_000_000); if !Task.isCancelled { copied = false } }
         } label: { Image(systemName: copied ? "checkmark" : "doc.on.doc") }
             .accessibilityLabel(copied ? "Copied" : "Copy transcript")
@@ -71,7 +71,7 @@ final class ExportFiles: ObservableObject {
     private var folder: URL?
     func refreshText(_ transcript: Transcript) {
         guard let folder else { return }
-        for (suffix, text) in [("txt", transcript.text), ("md", TranscriptExports.markdown(transcript)), ("vtt", TranscriptExports.vtt(transcript))] {
+        for (suffix, text) in [("txt", ProfanityFilter.apply(transcript.text)), ("md", TranscriptExports.markdown(transcript)), ("vtt", TranscriptExports.vtt(transcript))] {
             let url = folder.appendingPathComponent(TranscriptExports.filename(transcript)).appendingPathExtension(suffix)
             do { try Data(text.utf8).write(to: url, options: .atomic); files[suffix] = url } catch { audioError = error.localizedDescription }
         }
@@ -86,7 +86,7 @@ final class ExportFiles: ObservableObject {
             }
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             let name = TranscriptExports.filename(transcript)
-            for (suffix, text) in [("txt", transcript.text), ("md", TranscriptExports.markdown(transcript)), ("vtt", TranscriptExports.vtt(transcript))] {
+            for (suffix, text) in [("txt", ProfanityFilter.apply(transcript.text)), ("md", TranscriptExports.markdown(transcript)), ("vtt", TranscriptExports.vtt(transcript))] {
                 let url = folder.appendingPathComponent(name).appendingPathExtension(suffix)
                 try Data(text.utf8).write(to: url, options: .atomic); files[suffix] = url
             }

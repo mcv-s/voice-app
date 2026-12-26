@@ -83,6 +83,7 @@ struct CaptionModel: RawRepresentable, CaseIterable, Identifiable, Codable, Hash
     static let parakeet110 = Self(id: "parakeet110")
     static let parakeetUnified = Self(id: "parakeetUnified")
     static let parakeetV2 = Self(id: "parakeetV2")
+    static let trelis = Self(id: "trelis")
     static let graniteTurbo = Self(id: "graniteTurbo")
     static let nemotron35 = Self(id: "nemotron35")
     static let xasr = Self(id: "xasr")
@@ -109,7 +110,7 @@ struct CaptionModel: RawRepresentable, CaseIterable, Identifiable, Codable, Hash
     private static let builtIn: [Self] = [
         .zipformer, .apple, .moonshineSmall, .moonshineMedium, .moonshineTiny,
         .parakeetEOU, .zipformerKroko, .fastConformer, .fastConformerCTC, .nemotron,
-        .parakeet110, .parakeetUnified, .parakeetV2, .parakeetV3, .parakeetRedux, .nemotronUnified, .xasr, .graniteTurbo, .nemotron35,
+        .parakeet110, .parakeetUnified, .parakeetV2, .parakeetV3, .parakeetRedux, .nemotronUnified, .xasr, .trelis, .graniteTurbo, .nemotron35,
         .senseVoice, .qwen, .notesAI, .notesQwenSmall, .notesQwenLarge,
         .speakers, .whisperTiny, .whisperBase, .whisperBaseFull, .whisperSmall,
         .whisperMedium, .whisperLarge, .whisperTurbo, .distilSmall, .cohereTranscribe2,
@@ -119,6 +120,16 @@ struct CaptionModel: RawRepresentable, CaseIterable, Identifiable, Codable, Hash
     static var allCases: [Self] { builtIn + ModelCatalog.linkedModels }
 
     var id: String { rawValue }
+
+    var personalRatingKey: String {
+        // Linked models get a new UUID on each import. Remember the source without storing the URL in preferences.
+        if isLinked, let source = spec?.source {
+            let digest = SHA256.hash(data: Data(source.absoluteString.utf8))
+            return "personalModelRating-linked-" + Data(digest).base64EncodedString()
+        }
+        return "personalModelRating-" + id
+    }
+
     var spec: ModelSpec? {
         if isLinked { return ModelCatalog.linkedSpec(self) }
         guard let original = ModelCatalog.specs[rawValue], let alternative = ModelCatalog.specs[rawValue + "CoreML"],
@@ -224,6 +235,13 @@ enum ModelCatalog {
             return size == Int(asset.size)
         }
     }
+    static var supportsGraniteEncoder: Bool {
+        if #available(iOS 18, macOS 15, *) {
+            return HardwareMonitor.neural && Bundle.main.url(forResource: "GraniteEncoder", withExtension: "graph") != nil
+        }
+        return false
+    }
+
     static func neuralEngineDirectory(_ model: CaptionModel) -> URL {
         directory(model).appendingPathComponent("NeuralEngine", isDirectory: true)
     }
@@ -719,7 +737,31 @@ final class ModelLibrary: ObservableObject {
     }
 
 #endif
+    @Published private(set) var graniteProgress: Double?
+
+    func installGraniteEncoder() {
+        let model = CaptionModel.graniteTurbo
+        guard ModelCatalog.supportsGraniteEncoder, ModelCatalog.installed(model),
+              !ModelCatalog.neuralEngineInstalled(model), graniteProgress == nil else { return }
+        #if os(iOS)
+        do { try BackgroundModelDownloads.shared.enqueue(.init(model, neural: true)) }
+        catch { report(error.localizedDescription) }
+        #else
+        graniteProgress = 0
+        Task {
+            await NeuralEngineDownloads.shared.prepare(model)
+            graniteProgress = nil
+            revision += 1
+            guard ModelCatalog.installed(model) else { return }
+            if ModelCatalog.neuralEngineInstalled(model) { InferenceCalibration.shared.schedule(model) }
+            else { report("Core ML download failed. Granite is still available on CPU.") }
+        }
+        #endif
+    }
+
     func prepareNeuralEngine(for model: CaptionModel) {
+        // Granite's extra 692 MB download is user-initiated.
+        if model == .graniteTurbo { return }
         guard model.spec?.neuralEngineFiles != nil, HardwareMonitor.neural, ModelCatalog.installed(model) else { return }
         Task {
             #if os(iOS)
@@ -746,7 +788,7 @@ final class ModelLibrary: ObservableObject {
         do {
             try FileManager.default.removeItem(at: ModelCatalog.directory(model))
             Task { await InferenceCoordinator.shared.invalidate(model) }
-            if model.spec?.neuralEngineFiles != nil { Task { await SenseVoiceNeuralCache.shared.evict() } }
+            if model == .senseVoice { Task { await SenseVoiceNeuralCache.shared.evict() } }
             if model.isLinked, UserDefaults.standard.string(forKey: "uploadModel") == model.id {
                 UserDefaults.standard.removeObject(forKey: "uploadModel")
             }
@@ -763,7 +805,14 @@ final class ModelLibrary: ObservableObject {
         #endif
         message = ""; issue = nil; revision += 1
     }
-    var downloadedBytes: Int64 { CaptionModel.allCases.filter { $0.spec != nil && ModelCatalog.installed($0) }.reduce(0) { $0 + ($1.spec?.bytes ?? 0) } }
+    var downloadedBytes: Int64 {
+        CaptionModel.allCases.reduce(Int64(0)) { total, model in
+            guard let spec = model.spec, ModelCatalog.installed(model) else { return total }
+            let base = total + spec.bytes
+            guard let assets = spec.neuralEngineFiles, ModelCatalog.neuralEngineInstalled(model) else { return base }
+            return assets.reduce(base) { $0 + $1.size }
+        }
+    }
 
     nonisolated static func verify(_ url: URL, asset: ModelAsset) throws {
         let handle = try FileHandle(forReadingFrom: url); defer { try? handle.close() }
@@ -790,6 +839,9 @@ final class ModelLibrary: ObservableObject {
 #if os(iOS)
 extension ModelLibrary {
     func syncDownloads(_ jobs: [BackgroundModelDownloads.Job]) {
+        if jobs.contains(where: { $0.neural && $0.model == .graniteTurbo }) {
+            if graniteProgress == nil { graniteProgress = 0 }
+        } else if graniteProgress != nil { graniteProgress = nil }
         let current = jobs.first
         let next = current.flatMap { $0.neural || $0.model.isLinked ? nil : $0.model }
         if downloading != next {
@@ -813,6 +865,10 @@ extension ModelLibrary {
     }
 
     func downloadProgress(_ job: BackgroundModelDownloads.Job, fraction: Double) {
+        if job.neural {
+            if job.model == .graniteTurbo, fraction - (graniteProgress ?? 0) >= 0.005 { graniteProgress = fraction }
+            return
+        }
         if job.model.isLinked {
             if fraction - (linkedModelProgress ?? 0) >= 0.005 { linkedModelProgress = fraction }
         } else if fraction - progress >= 0.005 { progress = fraction }
@@ -829,7 +885,12 @@ extension ModelLibrary {
     func downloadFinished(_ job: BackgroundModelDownloads.Job, error: Error?) {
         let model = job.model
         if job.neural {
-            if error == nil { prepareNeuralEngine(for: model) }
+            if model == .graniteTurbo {
+                revision += 1
+                if let error {
+                    if !(error is CancellationError) { report("Granite Core ML download failed. " + error.localizedDescription) }
+                } else { InferenceCalibration.shared.schedule(model) }
+            } else if error == nil { prepareNeuralEngine(for: model) }
             return
         }
         revision += 1
@@ -866,6 +927,7 @@ private actor NeuralEngineDownloads {
         guard let assets = model.spec?.neuralEngineFiles, !assets.isEmpty,
               !ModelCatalog.neuralEngineInstalled(model), attempted.insert(model).inserted else { return }
         let manager = FileManager.default
+        defer { if model == .graniteTurbo { attempted.remove(model) } }
         let parent = ModelCatalog.directory(model)
         let staging = parent.appendingPathComponent(".neural-engine-download", isDirectory: true)
         do {

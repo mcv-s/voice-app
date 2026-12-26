@@ -7,15 +7,17 @@ struct MacTranscriptText: View {
     let save: (String, [TranscriptCue], Bool) -> Task<Bool, Never>
     @AppStorage("macTranscriptSize") private var size = 17.0
     @AppStorage("macTranscriptFont") private var family = "system"
+    @AppStorage(ProfanityFilter.key) private var filter = ProfanityFilter.defaultEnabled
     @State private var revision = 0
     var body: some View {
-        MacExpandingTextView(text: transcript.text, cues: transcript.cues ?? [], position: playback.position, playing: playback.playing, seekRevision: playback.seekRevision, size: size, family: family, revision: revision, changed: { revision += 1 }, save: save)
+        MacExpandingTextView(text: transcript.text, cues: transcript.cues ?? [], filter: filter, position: playback.position, playing: playback.playing, seekRevision: playback.seekRevision, size: size, family: family, revision: revision, changed: { revision += 1 }, save: save)
     }
 }
 
 private struct MacExpandingTextView: NSViewRepresentable {
     let text: String
     let cues: [TranscriptCue]
+    let filter: Bool
     let position: Double
     let playing: Bool
     let seekRevision: Int
@@ -63,7 +65,7 @@ private struct MacExpandingTextView: NSViewRepresentable {
         private var width: CGFloat = 0
         private var height: CGFloat?
         private var lifecycle: NSObjectProtocol?
-        init(_ source: MacExpandingTextView) { self.source = source; document = TranscriptDocument(text: source.text, cues: source.cues) }
+        init(_ source: MacExpandingTextView) { self.source = source; document = TranscriptDocument(text: source.text, cues: source.cues, filter: source.filter) }
         private var attributes: [NSAttributedString.Key: Any] {
             let base = source.family == "monospaced" ? NSFont.monospacedSystemFont(ofSize: source.size, weight: .regular) : NSFont.systemFont(ofSize: source.size)
             let font = source.family == "serif" ? NSFont(descriptor: base.fontDescriptor.withDesign(.serif) ?? base.fontDescriptor, size: source.size) ?? base : base
@@ -71,7 +73,7 @@ private struct MacExpandingTextView: NSViewRepresentable {
             return [.font: font, .foregroundColor: NSColor.textColor, .paragraphStyle: paragraph]
         }
         func attach(_ view: NSTextView) {
-            self.view = view; view.textStorage?.setAttributedString(NSAttributedString(string: document.text, attributes: attributes)); view.typingAttributes = attributes
+            self.view = view; view.textStorage?.setAttributedString(NSAttributedString(string: document.displayedText, attributes: attributes)); view.typingAttributes = attributes
             updateHighlight()
             lifecycle = NotificationCenter.default.addObserver(forName: NSApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in self?.flush() }
         }
@@ -81,12 +83,14 @@ private struct MacExpandingTextView: NSViewRepresentable {
             if next.seekRevision != source.seekRevision || next.position < source.position || external && next.text != document.text {
                 stopFollowing()
             }
+            let filterChanged = source.filter != next.filter
             source = next
             if external, !dirty, next.text != document.text {
-                pending?.cancel(); dirty = false; document = TranscriptDocument(text: next.text, cues: next.cues)
+                pending?.cancel(); dirty = false; document = TranscriptDocument(text: next.text, cues: next.cues, filter: next.filter)
                 clearHighlight(); height = nil
-                view.textStorage?.setAttributedString(NSAttributedString(string: document.text, attributes: attributes))
-            } else if external, !dirty { document = TranscriptDocument(text: next.text, cues: next.cues) }
+                view.textStorage?.setAttributedString(NSAttributedString(string: document.displayedText, attributes: attributes))
+            } else if external, !dirty { document.updateCues(next.cues) }
+            if filterChanged { refreshFilter(view) }
             if restyle { view.textStorage?.setAttributes(attributes, range: NSRange(location: 0, length: (view.string as NSString).length)); height = nil }
             if external || restyle { view.typingAttributes = attributes }
             if restyle { highlightGeometry = nil }
@@ -210,7 +214,19 @@ private struct MacExpandingTextView: NSViewRepresentable {
             pending?.cancel(); let work = DispatchWorkItem { [weak self] in self?.flush(urgent: false) }; pending = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
         }
-        func textDidEndEditing(_ notification: Notification) { flush() }
+        func textDidEndEditing(_ notification: Notification) {
+            flush()
+            if let view { refreshFilter(view) }
+        }
+        private func refreshFilter(_ view: NSTextView) {
+            document.setFilter(source.filter)
+            guard view.string != document.displayedText else { return }
+            clearHighlight()
+            view.textStorage?.setAttributedString(NSAttributedString(string: document.displayedText, attributes: attributes))
+            height = nil
+            view.invalidateIntrinsicContentSize()
+            updateHighlight()
+        }
         func flush(urgent: Bool = true) {
             pending?.cancel(); pending = nil
             guard dirty else { return }

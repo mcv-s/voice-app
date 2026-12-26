@@ -12,9 +12,10 @@ struct TranscriptTextArea: View {
     @AppStorage("transcriptFont") private var family = "system"
     @AppStorage("transcriptBold") private var bold = false
     @AppStorage("transcriptItalic") private var italic = false
+    @AppStorage(ProfanityFilter.key) private var filter = ProfanityFilter.defaultEnabled
     @State private var layoutRevision = 0
     var body: some View {
-        NativeTranscriptTextView(text: text, cues: cues, position: playback.position, playing: playback.playing, seekRevision: playback.seekRevision, editable: editable,
+        NativeTranscriptTextView(text: text, cues: cues, filter: filter, position: playback.position, playing: playback.playing, seekRevision: playback.seekRevision, editable: editable,
                                  style: TranscriptTextStyle(size: AppLayout.isDesktop ? min(26, size * 0.7) : size, family: family, bold: bold, italic: italic),
                                  layoutRevision: layoutRevision, layoutChanged: { layoutRevision += 1 }, save: save)
     }
@@ -38,6 +39,7 @@ private struct TranscriptTextStyle: Equatable {
 private struct NativeTranscriptTextView: UIViewRepresentable {
     let text: String
     let cues: [TranscriptCue]
+    let filter: Bool
     let position: Double
     let playing: Bool
     let seekRevision: Int
@@ -87,11 +89,11 @@ private struct NativeTranscriptTextView: UIViewRepresentable {
         private var measuredWidth: CGFloat = 0
         private var measuredHeight: CGFloat?
         init(_ source: NativeTranscriptTextView) {
-            self.source = source; document = TranscriptDocument(text: source.text, cues: source.cues)
+            self.source = source; document = TranscriptDocument(text: source.text, cues: source.cues, filter: source.filter)
         }
         func attach(_ view: UITextView) {
             self.view = view
-            view.attributedText = NSAttributedString(string: document.text, attributes: source.style.attributes)
+            view.attributedText = NSAttributedString(string: document.displayedText, attributes: source.style.attributes)
             view.typingAttributes = source.style.attributes
             view.isEditable = source.editable
             updateHighlight()
@@ -105,16 +107,18 @@ private struct NativeTranscriptTextView: UIViewRepresentable {
                 stopFollowing()
             }
             if next.editable != source.editable { view.isEditable = next.editable }
+            let filterChanged = source.filter != next.filter
             source = next
             if changedSource, !dirty, next.text != document.text {
                 pendingSave?.cancel(); dirty = false
-                document = TranscriptDocument(text: next.text, cues: next.cues)
+                document = TranscriptDocument(text: next.text, cues: next.cues, filter: next.filter)
                 clearHighlight()
-                view.attributedText = NSAttributedString(string: document.text, attributes: next.style.attributes)
+                view.attributedText = NSAttributedString(string: document.displayedText, attributes: next.style.attributes)
                 measuredHeight = nil
             } else if changedSource, !dirty {
-                document = TranscriptDocument(text: next.text, cues: next.cues)
+                document.updateCues(next.cues)
             }
+            if filterChanged { refreshFilter(view) }
             if changedStyle {
                 clearHighlight()
                 view.textStorage.setAttributes(next.style.attributes, range: NSRange(location: 0, length: view.textStorage.length))
@@ -249,7 +253,19 @@ private struct NativeTranscriptTextView: UIViewRepresentable {
             pendingSave = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
         }
-        func textViewDidEndEditing(_ textView: UITextView) { flush() }
+        func textViewDidEndEditing(_ textView: UITextView) {
+            flush()
+            refreshFilter(textView)
+        }
+        private func refreshFilter(_ view: UITextView) {
+            document.setFilter(source.filter)
+            guard view.text != document.displayedText else { return }
+            clearHighlight()
+            view.attributedText = NSAttributedString(string: document.displayedText, attributes: source.style.attributes)
+            measuredHeight = nil
+            view.invalidateIntrinsicContentSize()
+            updateHighlight()
+        }
         func textViewDidChangeSelection(_ textView: UITextView) {
             if !changingPlaybackHighlight { keepCaretVisible() }
         }

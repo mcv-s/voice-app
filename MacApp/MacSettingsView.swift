@@ -26,6 +26,7 @@ private struct MacGeneralSettings: View {
                 }
                 Text("Used for new imports. Models download when first needed; transcription runs locally.").font(.callout).foregroundStyle(.secondary)
             }
+            Section { ProfanityFilterSetting() }
             Section("Queue") {
                 LabeledContent("Processing", value: store.paused ? "Paused after current file" : "Automatic")
                 Button(store.paused ? "Resume Queue" : "Pause After Current File") { store.togglePause() }
@@ -111,6 +112,8 @@ struct MacModelsView: View {
                     Link(destination: model.spec?.source ?? CaptionModel.appleSpeechSource) {
                         Label(model.isLinked ? "Download source" : "Source & license", systemImage: model.isLinked ? "link" : "c.circle")
                     }
+                    PersonalModelRating(model: model, editable: true)
+                    if model == .graniteTurbo { GraniteAcceleration(library: library) }
                     if !model.isNotesAI {
                         ModelScoreDetail(model: model)
                         if model == .apple {
@@ -155,6 +158,7 @@ struct MacModelsView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(model.title).font(.headline.bold()).foregroundStyle(.primary)
                         if !model.isNotesAI { ModelRatings(model: model) }
+                        PersonalModelRating(model: model)
                     }.font(.callout).foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
                 }.buttonStyle(.plain)

@@ -10,11 +10,13 @@ python3 - <<'PY'
 import subprocess,pathlib
 s=subprocess.check_output(['nm','-gU','build/llama-simulator-arm64/src/libllama.a'],text=True)
 exports=sorted(set(line.split()[-1] for line in s.splitlines() if ' T _llama_' in line))
+exports += ['_IScribrTrelisOpen', '_IScribrTrelisDecode', '_IScribrTrelisClose']
 pathlib.Path('build/llama-simulator-exports.txt').write_text('\n'.join(exports)+'\n')
 PY
 for arch in arm64 x86_64; do
     build_dir="$PWD/build/llama-simulator-$arch"
     xcrun --sdk iphonesimulator clang -dynamiclib -target "$arch-apple-ios16.4-simulator" -isysroot "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
+        "$build_dir/trelis.o" "$build_dir/tools/mtmd/libmtmd.a" "$build_dir/vendor/hash/libvendor-hash.a" \
         -Wl,-force_load,"$build_dir/src/libllama.a" \
         -Wl,-force_load,"$build_dir/ggml/src/libggml.a" \
         -Wl,-force_load,"$build_dir/ggml/src/libggml-base.a" \

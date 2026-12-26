@@ -42,6 +42,42 @@ struct PercentageBar: View {
     }
 }
 
+struct GraniteAcceleration: View {
+    @ObservedObject var library: ModelLibrary
+    @ObservedObject private var calibration = InferenceCalibration.shared
+    @State private var summary = ""
+
+    var body: some View {
+        if ModelCatalog.supportsGraniteEncoder && ModelCatalog.installed(.graniteTurbo) {
+            VStack(alignment: .leading, spacing: 6) {
+                if ModelCatalog.neuralEngineInstalled(.graniteTurbo) {
+                    Label("Core ML installed", systemImage: "cpu")
+                    Text(calibration.running ? "Comparing inference speeds…" : summary)
+                        .font(.caption).foregroundStyle(.secondary)
+                        .task(id: calibration.running) {
+                            guard !calibration.running else { return }
+                            let hardware = await HardwareMonitor.snapshot()
+                            summary = await InferenceCoordinator.shared.graniteSummary(on: hardware)
+                        }
+                } else if let fraction = library.graniteProgress {
+                    #if os(iOS)
+                    HStack {
+                        PercentageBar(value: fraction)
+                        Button("Cancel") { BackgroundModelDownloads.shared.cancel(.graniteTurbo, neural: true) }
+                    }
+                    #else
+                    ProgressView("Downloading Core ML…")
+                    #endif
+                } else {
+                    Button("Download Core ML acceleration (692 MB)") { library.installGraniteEncoder() }
+                    Text("Optional for file transcription. The CPU model stays available.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }.buttonStyle(.borderless)
+        }
+    }
+}
+
 struct ModelDownloadState: View {
     @ObservedObject var library: ModelLibrary
     let model: CaptionModel
@@ -118,7 +154,7 @@ struct ModelSortMenu: View {
 
 struct ModelRatingsBanner: View {
     var body: some View {
-        Label("Ratings come from published tests on other devices. Speed and accuracy can vary with your device and audio.", systemImage: "info.circle")
+        Label("Speed and accuracy figures come from published tests on other devices. Results can vary with your device and audio.", systemImage: "info.circle")
             .font(.footnote)
             .foregroundStyle(.secondary)
     }
@@ -164,8 +200,59 @@ struct ModelRatings: View {
                 Text(quality + (simple ? " accuracy" : " WER") + scope)
             }
             if let speed { Text(simple ? speed + " fastest" : "First token " + speed) }
-            if quality == nil && speed == nil { Text("Ratings unavailable") }
+            if quality == nil && speed == nil { Text("Benchmarks unavailable") }
         }.font(.caption).foregroundStyle(.secondary)
+    }
+}
+
+struct PersonalModelRating: View {
+    @AppStorage private var rating: Int
+    private let editable: Bool
+
+    init(model: CaptionModel, editable: Bool = false) {
+        _rating = AppStorage(wrappedValue: 0, model.personalRatingKey)
+        self.editable = editable
+    }
+
+    var body: some View {
+        if editable {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Your rating")
+                    Spacer()
+                    if rating > 0 {
+                        Button("Clear") { rating = 0 }
+                            .accessibilityLabel("Clear your rating")
+                    }
+                }
+                HStack(spacing: 0) {
+                    ForEach(1...5, id: \.self) { value in
+                        Button {
+                            rating = value
+                        } label: {
+                            Image(systemName: value <= rating ? "star.fill" : "star")
+                                .font(.title2)
+                                .foregroundColor(value <= rating ? VoiceTheme.accent : .secondary)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel(value == 1 ? "1 star" : "\(value) stars")
+                        .accessibilityAddTraits(rating == value ? .isSelected : [])
+                    }
+                }.frame(maxWidth: 240)
+            }.buttonStyle(.borderless)
+        } else if rating > 0 {
+            HStack(spacing: 3) {
+                Text("Your rating")
+                ForEach(1...5, id: \.self) { value in
+                    Image(systemName: value <= rating ? "star.fill" : "star")
+                }
+            }
+            .font(.caption)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Your rating")
+            .accessibilityValue("\(rating) out of 5")
+        }
     }
 }
 

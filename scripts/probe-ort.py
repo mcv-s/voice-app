@@ -13,6 +13,10 @@ def probe(sdk, sherpa, ort):
     directory = root/"Capabilities"/sdk
     directory.mkdir(parents=True, exist_ok=True)
     # Pin the stable v18 C ABI. Both platforms already link a newer ORT.
+    bridge = directory/"TrelisRuntime"
+    bridge.mkdir(exist_ok=True)
+    shutil.copyfile(pathlib.Path(__file__).with_name("TrelisRuntime.h"), bridge/"TrelisRuntime.h")
+    (bridge/"module.modulemap").write_text('module TrelisRuntime { header "TrelisRuntime.h" export * }\n')
     module = directory/"WaveformRuntime"
     module.mkdir(exist_ok=True)
     header = module/"onnxruntime_c_api.h"

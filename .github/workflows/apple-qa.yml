@@ -99,7 +99,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: Frameworks/llama.xcframework
-          key: llama-xcode26.3-${{ runner.arch }}-${{ hashFiles('scripts/*llama*.sh') }}
+          key: llama-xcode26.3-${{ runner.arch }}-${{ hashFiles('scripts/*llama*.sh', 'scripts/TrelisRuntime.*') }}
       - name: Compile device and Simulator libraries
         if: matrix.platform == 'iOS' && steps.llama.outputs.cache-hit != 'true'
         run: bash scripts/setup-llama.sh

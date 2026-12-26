@@ -1641,6 +1641,34 @@
     ]
   },
   {
+    "id": "trelis",
+    "title": "Trelis Streaming Transcription 1",
+    "family": "trelis",
+    "live": false,
+    "detail": "20 languages. Local GGUF transcription with clean text and buffered captions about every six seconds.",
+    "featureDim": 0,
+    "source": "https://huggingface.co/Trelis/streaming-transcription-1-GGUF",
+    "license": "Apache-2.0",
+    "files": [
+      {
+        "path": "mmproj-streaming-transcription-1-Q8_0.gguf",
+        "role": "projector",
+        "url": "https://huggingface.co/Trelis/streaming-transcription-1-GGUF/resolve/ae272c4f6ace1803611c0c4a66a05b7e3b390983/mmproj-streaming-transcription-1-Q8_0.gguf",
+        "checksum": "d3c337d281b0531da9317673f15a9c493f1dd0e49a5aa0d6d4a6147f6a7306cc",
+        "checksumType": "sha256",
+        "size": 348336992
+      },
+      {
+        "path": "streaming-transcription-1-Q4_K_M.gguf",
+        "role": "model",
+        "url": "https://huggingface.co/Trelis/streaming-transcription-1-GGUF/resolve/ae272c4f6ace1803611c0c4a66a05b7e3b390983/streaming-transcription-1-Q4_K_M.gguf",
+        "checksum": "85e857806efa2d1b168a717831dc7b50f13093f53f3d77b2724f9605c678d6c3",
+        "checksumType": "sha256",
+        "size": 1282435712
+      }
+    ]
+  },
+  {
     "id": "graniteTurbo",
     "title": "Granite Speech 5.0 TurboCTC",
     "family": "waveformCTC",
@@ -1664,6 +1692,24 @@
         "url": "https://huggingface.co/gagni/granite-speech-5.0-470m-turboctc-onnx/resolve/67e808153220ecd3d8614adab9379c0d17bbe024/tokenizer.json",
         "size": 1699784,
         "checksum": "a1c3ca763ce0690faf0df3456365358547acfdf766122c9e4a69be8e8708042e",
+        "checksumType": "sha256"
+      }
+    ],
+    "neuralEngineFiles": [
+      {
+        "role": "manifest",
+        "path": "GraniteSpeech.mlpackage/Manifest.json",
+        "url": "https://huggingface.co/swaynehales/granite-speech-5.0-470m-turboctc-coreml-masked-8bit/resolve/c16890d4b8f692cb9b204e6c425e1e6b10d311d2/GraniteSpeech.mlpackage/Manifest.json",
+        "size": 617,
+        "checksum": "94038f6e5155e5e20b21b1963358dbf827827349d8dedbe293fbc91f052b74e5",
+        "checksumType": "sha256"
+      },
+      {
+        "role": "weights",
+        "path": "GraniteSpeech.mlpackage/Data/com.apple.CoreML/weights/weight.bin",
+        "url": "https://huggingface.co/swaynehales/granite-speech-5.0-470m-turboctc-coreml-masked-8bit/resolve/c16890d4b8f692cb9b204e6c425e1e6b10d311d2/GraniteSpeech.mlpackage/Data/com.apple.CoreML/weights/weight.bin",
+        "size": 691635072,
+        "checksum": "b7bc4907e8c6e519a5e54cf8e566b494a7a00b5287f52f8e7ade569d5451414d",
         "checksumType": "sha256"
       }
     ]

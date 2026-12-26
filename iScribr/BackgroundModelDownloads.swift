@@ -246,7 +246,7 @@ final class BackgroundModelDownloads: NSObject, URLSessionDownloadDelegate {
     }
 
     private func updateProgress(expected: Int64 = 0) {
-        guard let job = active, !job.neural else { return }
+        guard let job = active else { return }
         let total = job.link == nil ? files.reduce(Int64(0)) { $0 + $1.size } : expected
         guard total > 0 else { return }
         library?.downloadProgress(job, fraction: min(0.9999, Double(received.values.reduce(0, +)) / Double(total)))

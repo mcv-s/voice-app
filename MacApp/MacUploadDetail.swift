@@ -34,7 +34,7 @@ struct MacUploadDetail: View {
                             MacMediaControls(playback: playback)
                             if let transcript = item.job.transcript, item.job.status == .complete {
                                 MacTranscriptText(transcript: transcript, playback: playback) { text, cues, urgent in store.saveEdit(id, text: text, cues: cues, urgent: urgent) }.id(id)
-                                if let previous = transcript.originalText { DisclosureGroup("Previous Transcription") { Text(previous).textSelection(.enabled).font(.body) } }
+                                if let previous = transcript.originalText { DisclosureGroup("Previous Transcription") { FilteredText(previous).textSelection(.enabled).font(.body) } }
                                 if let issue = item.exportIssue {
                                     GroupBox("Watch-Folder Export") { Text(issue).foregroundStyle(.red); Button("Retry Export") { Task { await store.exportWatched(id) } } }
                                 } else if !item.exported.isEmpty {
@@ -58,7 +58,7 @@ struct MacUploadDetail: View {
                     ToolbarItem {
                         Button {
                             NSApp.keyWindow?.makeFirstResponder(nil)
-                            NSPasteboard.general.clearContents(); NSPasteboard.general.setString(store.item(id)?.job.transcript?.text ?? "", forType: .string)
+                            NSPasteboard.general.clearContents(); NSPasteboard.general.setString(ProfanityFilter.apply(store.item(id)?.job.transcript?.text ?? ""), forType: .string)
                             copied = true
                             Task { try? await Task.sleep(for: .seconds(1.5)); copied = false }
                         } label: { Label(copied ? "Copied" : "Copy Transcript", systemImage: copied ? "checkmark" : "doc.on.doc") }

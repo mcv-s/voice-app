@@ -7,3 +7,9 @@ Original model: https://huggingface.co/Zengwei/icefall-asr-librispeech-streaming
 Model training: https://github.com/k2-fsa/icefall/pull/1058
 
 The legacy Zipformer model archive's README declares Apache 2.0. No speech or language-model weights are bundled in this release. Optional downloads have model-specific sources and licenses listed in Settings → Models and ModelCatalog.json. See MODEL-LICENSE.md and accompanying license texts for the legacy model attribution.
+
+Granite Speech 5.0 TurboCTC (IBM Granite) and Trelis Streaming Transcription 1 are distributed under Apache 2.0 (MODEL-APACHE-2.0.txt).
+GraniteEncoder.graph is a modification of the masked 8-bit conversion by swaynehales, revision c16890d4b8f692cb9b204e6c425e1e6b10d311d2.
+iScribr shortened the time dimensions and position constants to 1,024 frames. The paired weights are downloaded separately.
+https://huggingface.co/swaynehales/granite-speech-5.0-470m-turboctc-coreml-masked-8bit
+https://huggingface.co/Trelis/streaming-transcription-1-GGUF

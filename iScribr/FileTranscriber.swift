@@ -170,7 +170,11 @@ actor FileTranscriber {
         }
         loadedPlan = plan
         #if os(iOS)
-        if RuntimeSelection.calibration == nil { PerformanceTrace.shared.begin("File", model, plan: plan) }
+        if RuntimeSelection.calibration == nil {
+            let operations = model == .graniteTurbo && plan.isCoreML
+                ? await coordinator.graniteOperations(for: plan, on: hardware) : nil
+            PerformanceTrace.shared.begin("File", model, plan: plan, operations: operations)
+        }
         defer { if RuntimeSelection.calibration == nil { PerformanceTrace.shared.finish() } }
         #endif
         let started = ProcessInfo.processInfo.systemUptime
@@ -207,7 +211,7 @@ actor FileTranscriber {
             guard RuntimeSelection.calibration == nil else { throw RetryOnCPU() }
             try await RuntimeSelection.awaitBatchCapacity()
             let current = await HardwareMonitor.snapshot()
-            if !permit.invalid, current.active, !current.constrained, plan.useGPU || plan.device == .coreMLProvider {
+            if !permit.invalid, current.active, !current.constrained, plan.useGPU || plan.isCoreML || plan.device == .coreMLProvider {
                 await coordinator.reject(model, on: hardware)
             } else { await coordinator.restrictTemporarily() }
             guard InferencePolicy.admits(bytes: model.spec?.bytes ?? 0, available: current.availableBytes) else {
@@ -234,7 +238,7 @@ actor FileTranscriber {
         try Task.checkCancellation()
         try await RuntimeSelection.atBoundary()
         #if DEBUG
-        if RuntimeSelection.plan?.useGPU == true, Self.simulateGPUFailure || ProcessInfo.processInfo.arguments.contains("--fail-accelerator") {
+        if RuntimeSelection.plan?.useGPU == true || RuntimeSelection.plan?.isCoreML == true, Self.simulateGPUFailure || ProcessInfo.processInfo.arguments.contains("--fail-accelerator") {
             throw RetryOnCPU()
         }
         #endif

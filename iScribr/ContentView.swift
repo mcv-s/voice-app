@@ -219,7 +219,7 @@ struct ContentView: View {
                         }.padding(.vertical, 8).contentShape(Rectangle())
                     }.contextMenu {
                         Button { path.append(.export(item.id)) } label: { Label("Export", systemImage: "square.and.arrow.up") }
-                        Button { UIPasteboard.general.string = item.text } label: { Label("Copy text", systemImage: "doc.on.doc") }
+                        Button { UIPasteboard.general.string = ProfanityFilter.apply(item.text) } label: { Label("Copy text", systemImage: "doc.on.doc") }
                         Button(role: .destructive) { store.delete(item.id) } label: { Label("Delete", systemImage: "trash").foregroundColor(.red) }.tint(.red)
                     }.swipeActions {
                         Button(role: .destructive) { store.delete(item.id) } label: { Label("Delete", systemImage: "trash").foregroundColor(.red) }.tint(.red)
@@ -252,7 +252,7 @@ private struct RecordingRow: View {
             Image(systemName: item.audioFile == nil ? "doc.text" : "waveform").font(.title2).foregroundColor(green)
                 .frame(width: 42, height: 48)
             VStack(alignment: .leading, spacing: 7) {
-                Text(item.title).font(.headline).foregroundColor(.primary).lineLimit(2)
+                FilteredText(item.title).font(.headline).foregroundColor(.primary).lineLimit(2)
                 Text(item.date.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundColor(.secondary)
                 Text(item.audioFile == nil ? "Text only" : "Audio · \(timeLabel(item.duration))").font(.caption).foregroundColor(.secondary)
             }
@@ -432,7 +432,7 @@ private struct LiveCaptionScroll: View {
                             value: TranscriptionScrollMetrics(top: marker.frame(in: .named("captions")).minY))
                     })
                     if display.blocks.isEmpty {
-                        Text(store.text.isEmpty ? (store.recording ? "Listening…" : "Start a recording to see speech here.") : store.text)
+                        FilteredText(store.text.isEmpty ? (store.recording ? "Listening…" : "Start a recording to see speech here.") : store.text)
                             .font(TranscriptTypography.font(size: AppLayout.isDesktop ? min(captionSize, 32) : captionSize, family: family, bold: bold, italic: italic)).lineSpacing(8)
                             .foregroundColor(store.text.isEmpty ? .secondary : .primary)
                             .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled).padding(20)
@@ -568,10 +568,10 @@ struct TranscriptPage: View {
             if let item {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 24) {
-                        Text(item.title).font(.title.bold())
+                        FilteredText(item.title).font(.title.bold())
                         Text(item.date.formatted(date: .long, time: .shortened)).font(.subheadline).foregroundColor(.secondary)
                         if item.audioFile != nil && store.activeRecordingID != id {
-                            MediaPlayerCard(playback: playback, name: item.title, disabled: store.recording || store.busy)
+                            MediaPlayerCard(playback: playback, name: ProfanityFilter.apply(item.title), disabled: store.recording || store.busy)
                         }
                         if store.refiningID == id {
                             Label(store.refinementStatus, systemImage: "sparkles").font(.subheadline).foregroundColor(.secondary)
@@ -585,7 +585,7 @@ struct TranscriptPage: View {
                         if let summary = item.summary {
                             VStack(alignment: .leading, spacing: 10) {
                                 Label("Summary", systemImage: "sparkles").font(.headline)
-                                Text(summary).font(.body).textSelection(.enabled)
+                                FilteredText(summary).font(.body).textSelection(.enabled)
                             }
                         }
                         if item.cues?.contains(where: { $0.text == "…" }) == true {
@@ -598,7 +598,7 @@ struct TranscriptPage: View {
                             store.saveEdit(id, text: text, cues: cues, urgent: urgent)
                         }.id(id).frame(maxWidth: .infinity, alignment: .leading)
                         if let original = item.originalText {
-                            DisclosureGroup("Original live text") { Text(original).font(.body).textSelection(.enabled).padding(.top, 8) }
+                            DisclosureGroup("Original live text") { FilteredText(original).font(.body).textSelection(.enabled).padding(.top, 8) }
                         }
                     }.padding(AppLayout.isDesktop ? 32 : 24).desktopReadingWidth(980)
                 }.scrollDismissesKeyboard(.interactively).appPageTitle("Transcript", root: AppLayout.isDesktop) {
@@ -611,7 +611,11 @@ struct TranscriptPage: View {
                     }
                     .alert("Rename recording", isPresented: $renaming) {
                         TextField("Title", text: $titleDraft)
-                        Button("Save") { store.rename(id, title: titleDraft) }
+                        Button("Save") {
+                            var title = TranscriptDocument(text: item.title, cues: [], filter: ProfanityFilter.enabled)
+                            title.reconcile(titleDraft)
+                            store.rename(id, title: title.text)
+                        }
                         Button("Cancel", role: .cancel) {}
                     }
                     .confirmationDialog("Delete this transcript and its audio recording?", isPresented: $confirmDelete, titleVisibility: .visible) {
@@ -636,7 +640,7 @@ struct TranscriptPage: View {
                             CopyTextButton(text: item.text)
                             TranscriptExportMenu(transcript: item, audio: store.audioURL(for: item))
                                 Menu {
-                                    Button { titleDraft = item.title; renaming = true } label: { Label("Rename", systemImage: "character.cursor.ibeam") }
+                                    Button { titleDraft = ProfanityFilter.apply(item.title); renaming = true } label: { Label("Rename", systemImage: "character.cursor.ibeam") }
                                     Button {
                                         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                                         playback.stop()
@@ -676,6 +680,7 @@ private struct SettingsForm: View {
                     Label("Manage Data · " + ByteCountFormatter.string(fromByteCount: library.downloadedBytes, countStyle: .decimal), systemImage: "internaldrive")
                 }
             }
+            Section { ProfanityFilterSetting() }
             ICloudSyncSection(sync: store.cloudSync)
             Section {
                 NavigationLink { PrivacyAndLicensesPage() } label: { Label("Privacy & licenses", systemImage: "hand.raised") }
@@ -719,7 +724,7 @@ private struct StableCaptionParagraph: View, Equatable {
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             if let speaker = block.speaker { Text("Speaker \(speaker + 1)").font(.caption.bold()).foregroundColor(VoiceTheme.speaker(speaker)) }
-            Text(block.text).foregroundColor(VoiceTheme.speaker(block.speaker)).font(TranscriptTypography.font(size: size, family: family, bold: bold, italic: italic)).lineSpacing(8)
+            FilteredText(block.text).foregroundColor(VoiceTheme.speaker(block.speaker)).font(TranscriptTypography.font(size: size, family: family, bold: bold, italic: italic)).lineSpacing(8)
             .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
             .background(GeometryReader { geometry in Color.clear.preference(key: CaptionHeightKey.self, value: geometry.size.height) })
             .onPreferenceChange(CaptionHeightKey.self) { reservedHeight = max(reservedHeight, $0) }
@@ -728,7 +733,6 @@ private struct StableCaptionParagraph: View, Equatable {
             .onChange(of: family) { _ in reservedHeight = 0 }
             .onChange(of: bold) { _ in reservedHeight = 0 }
             .onChange(of: italic) { _ in reservedHeight = 0 }
-            .accessibilityLabel(block.text)
             .transaction { $0.animation = nil }
         }
     }

@@ -14,6 +14,7 @@ final class PerformanceTrace: @unchecked Sendable {
         var model = "—"
         var engine = "—"
         var route = "—"
+        var operations: String?
         var fallback = false
         var active = false
         var live = CaptureHealth()
@@ -33,13 +34,14 @@ final class PerformanceTrace: @unchecked Sendable {
     var snapshot: Snapshot { lock.withLock { state } }
     func clear() { lock.withLock { state = Snapshot() } }
 
-    func begin(_ activity: String, _ model: CaptionModel, plan: ExecutionPlan? = nil) {
+    func begin(_ activity: String, _ model: CaptionModel, plan: ExecutionPlan? = nil, operations: String? = nil) {
         let runtime = RuntimeSelection.runtime(for: model)
         let title = model.isLinked ? "Linked model" : model.title
         let label: String
         switch runtime {
         case .sherpa: label = "Sherpa ONNX"
-        case .waveform: label = "ONNX Runtime"
+        case .trelis: label = "Trelis · llama.cpp"
+        case .waveform: label = plan?.isCoreML == true ? "Granite · Core ML" : "ONNX Runtime"
         case .coreML: label = "Core ML"
         case .managed: label = model == .apple ? "Apple Speech" : "Moonshine"
         case .whisper: label = "Whisper"
@@ -54,6 +56,7 @@ final class PerformanceTrace: @unchecked Sendable {
             state.activity = activity
             state.model = title
             state.engine = label
+            state.operations = operations
             if cpuOnlyMoonshine { state.route = "CPU · Moonshine" }
             else if runtime == .coreML && plan == nil { state.route = "Loading encoder" }
             else { state.route = Self.describe(initial) }
@@ -95,6 +98,7 @@ final class PerformanceTrace: @unchecked Sendable {
             if state.activity == "Live" && plan.device == .coreMLProvider {
                 state.route = "ONNX · CPU + Neural Engine"
             } else { state.route = Self.describe(plan) }
+            if fallback && state.engine == "Granite · Core ML" { state.engine = "ONNX Runtime"; state.operations = nil }
             state.fallback = state.fallback || fallback
             if state.activity == "Live" { state.liveRoute = state.route }
         }
@@ -187,6 +191,7 @@ private final class PerformanceSampler: NSObject, ObservableObject {
         let state = s.active ? s.activity : s.activity == "Idle" ? "Idle" : "Last · " + s.activity
         rows = [
             Row("Activity", state), Row("Model", s.model), Row("Engine", s.engine),
+            Row("Planned operations", s.operations ?? "—"),
             Row("Configured", s.route), Row("CPU fallback", s.fallback ? "Yes" : "No"),
             Row("App CPU", cpu), Row("Memory footprint", memory), Row("Display FPS", fps),
             Row("Thermal state", thermal), Row("Low Power Mode", p.isLowPowerModeEnabled ? "On" : "Off"),
@@ -244,14 +249,14 @@ struct PerformanceMonitorView: View {
                         Text("No audio, transcript, file paths or accessory names are copied. The live bar and display sampling use extra power.")
                     }
                     Section("Runtime") {
-                        ForEach(sampler.rows.prefix(13)) { row in LabeledContent(row.id, value: row.value) }
+                        ForEach(sampler.rows.prefix(14)) { row in LabeledContent(row.id, value: row.value) }
                     }
                     Section("Current or last recording") {
-                        ForEach(sampler.rows.dropFirst(13)) { row in LabeledContent(row.id, value: row.value) }
+                        ForEach(sampler.rows.dropFirst(14)) { row in LabeledContent(row.id, value: row.value) }
                     }
                     Section("Reading the numbers") {
                         Text("CPU uses 100% per busy core. Display FPS counts display-link callbacks, which can vary with refresh rate. Decoder speed compares audio length to time in the recognizer. A growing queue means captions are falling behind.")
-                        Text("Configured lists the requested processors. Core ML can split operations across devices. Exact GPU and Neural Engine load is unavailable here.")
+                        Text("Configured lists the requested processors. For Granite, Planned operations shows how many operations Core ML assigned to each processor in the calibration plan. These counts do not measure load. Core ML can split operations across devices. Exact GPU and Neural Engine load is unavailable here.")
                     }
                 }.navigationTitle("Performance Monitor").navigationBarTitleDisplayMode(.inline)
             }

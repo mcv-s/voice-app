@@ -177,8 +177,15 @@ extension VoiceStore {
             report["delete_preserves_audio"] = !recordings.contains(where: { $0.id == item.id }) && FileManager.default.fileExists(atPath: audio.path)
             undoDelete()
             report["undo_restores_recording_and_audio"] = recordings.contains(where: { $0.id == item.id }) && FileManager.default.fileExists(atPath: audio.path)
+            UserDefaults.standard.set(4, forKey: CaptionModel.moonshineTiny.personalRatingKey)
+            UserDefaults.standard.set(2, forKey: CaptionModel.fastConformer.personalRatingKey)
             selectedModel = .moonshineTiny
             removeModel(.moonshineTiny)
+            report["personal_rating_survives_removal"] = !ModelCatalog.installed(.moonshineTiny)
+                && UserDefaults.standard.integer(forKey: CaptionModel.moonshineTiny.personalRatingKey) == 4
+            UserDefaults.standard.set(0, forKey: CaptionModel.moonshineTiny.personalRatingKey)
+            report["clear_rating_without_download"] = UserDefaults.standard.integer(forKey: CaptionModel.moonshineTiny.personalRatingKey) == 0
+                && UserDefaults.standard.integer(forKey: CaptionModel.fastConformer.personalRatingKey) == 2
             report["selected_model_removal_switches_to_transducer"] = !ModelCatalog.installed(.moonshineTiny) && selectedModel == .fastConformer
             removeModel(.fastConformer)
             report["last_live_model_removal_explains_reason"] = ModelCatalog.installed(.fastConformer) && models.issue?.contains("only downloaded live") == true

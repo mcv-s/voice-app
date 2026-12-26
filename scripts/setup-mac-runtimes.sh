@@ -60,4 +60,5 @@ EXPORTS
         -o "$version/Moonshine"
 fi
 
+bash scripts/build-llama-simulator.sh macosx
 python3 scripts/probe-ort.py macosx

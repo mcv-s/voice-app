@@ -8,6 +8,8 @@ import os
 
 // Batch models decode bounded audio windows for both files and live captions.
 actor OfflineRecognizer {
+    private var granite: GraniteEncoder?
+    private var trelis: TrelisRecognizer?
     private var waveform: WaveformRecognizer?
     private var loadedModel: CaptionModel?
     private var native: (model: CaptionModel, engine: NativeTransducer)?
@@ -71,7 +73,40 @@ actor OfflineRecognizer {
         return text
     }
 
+    private func prepareTrelis() async throws -> TrelisRecognizer {
+        if let trelis { return trelis }
+        let hardware = await HardwareMonitor.snapshot()
+        guard InferencePolicy.admits(bytes: CaptionModel.trelis.spec?.bytes ?? 0, available: hardware.availableBytes) else {
+            throw CaptionError.message("Not enough memory to load Trelis. Close other apps or select a smaller model.")
+        }
+        try Task.checkCancellation()
+        try RuntimeSelection.checkPermit()
+        let engine = try TrelisRecognizer()
+        trelis = engine
+        return engine
+    }
+
+    private func prepareGranite() async throws -> GraniteEncoder {
+        if let granite { return granite }
+        do {
+            let encoder = try await GraniteEncoder()
+            granite = encoder
+            return encoder
+        } catch {
+            try Task.checkCancellation()
+            throw RetryOnCPU()
+        }
+    }
+
     func prepareBuffered(model: CaptionModel) async throws {
+        if model == .graniteTurbo, RuntimeSelection.plan?.isCoreML == true {
+            _ = try await prepareGranite()
+            return
+        }
+        if model == .trelis {
+            _ = try await prepareTrelis()
+            return
+        }
         if model.spec?.family == "waveformCTC" {
             if waveform == nil { waveform = try WaveformRecognizer(model) }
         } else if model.usesCoreMLTransducer {
@@ -110,6 +145,21 @@ actor OfflineRecognizer {
     func decodeWindow(_ samples: [Float], model: CaptionModel) async throws -> String {
         try Task.checkCancellation()
         try RuntimeSelection.checkPermit()
+        if model == .graniteTurbo, RuntimeSelection.plan?.isCoreML == true {
+            do {
+                let encoder = try await prepareGranite()
+                return try await encoder.transcribe(samples)
+            } catch {
+                try Task.checkCancellation()
+                throw RetryOnCPU()
+            }
+        }
+        if model == .trelis {
+            let engine = try await prepareTrelis()
+            let text = try engine.transcribe(samples)
+            try RuntimeSelection.checkPermit()
+            return text
+        }
         if model.spec?.family == "waveformCTC" {
             if waveform == nil { waveform = try WaveformRecognizer(model) }
             guard let waveform else { throw CaptionError.message("Missing waveform recognizer.") }

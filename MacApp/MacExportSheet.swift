@@ -19,7 +19,7 @@ struct MacExportSheet: View {
     var body: some View {
         VStack(spacing: 0) {
             Form {
-                Section { Text(sources.count == 1 ? sources[0].transcript.title : "\(sources.count) files").font(.headline) }
+                Section { FilteredText(sources.count == 1 ? sources[0].transcript.title : "\(sources.count) files").font(.headline) }
                 Section {
                     MacFormatPicker(formats: Binding(get: { formats }, set: { next in preference = ExportFormat.allCases.filter { next.contains($0) }.map(\.rawValue).joined(separator: ",") }), available: available)
                 }

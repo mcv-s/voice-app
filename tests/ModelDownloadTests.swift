@@ -186,5 +186,16 @@ struct ModelDownloadTests {
         relaunched.reset()
         precondition(lib.pending.isEmpty && relaunched.session.downloads.count == count)
         print("PASS reschedule only missing files, reject incomplete ranges and reset without starting queued work")
+
+        let optional = BackgroundModelDownloads()
+        optional.connect(lib)
+        try optional.enqueue(.init(first, neural: true))
+        for _ in 0..<100 where optional.session.downloads.count < 2 { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(optional.session.downloads.count == 2)
+        for asset in optional.session.downloads { try complete(optional, asset) }
+        for _ in 0..<100 where !lib.pending.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(ModelCatalog.neuralEngineInstalled(first) && ModelCatalog.installed(first))
+        precondition(FileManager.default.fileExists(atPath: ModelCatalog.neuralEngineDirectory(first).appendingPathComponent("sub/b").path))
+        print("PASS optional nested model files install independently of the original model")
     }
 }

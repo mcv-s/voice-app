@@ -348,7 +348,7 @@ struct UploadDetailView: View {
             TranscriptTextArea(text: transcript.text, cues: transcript.cues ?? [], playback: playback) { text, cues, urgent in
                 queue.saveEdit(id, text: text, cues: cues, urgent: urgent)
             }.id(id).frame(maxWidth: .infinity, alignment: .leading)
-            if let previous = transcript.originalText { DisclosureGroup("Previous transcription") { Text(previous).textSelection(.enabled).font(.body) } }
+            if let previous = transcript.originalText { DisclosureGroup("Previous transcription") { FilteredText(previous).textSelection(.enabled).font(.body) } }
         }
     }
 }

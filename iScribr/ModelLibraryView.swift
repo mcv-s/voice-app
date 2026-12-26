@@ -76,6 +76,7 @@ struct ModelLibraryView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(model.title).font(.headline.bold()).foregroundStyle(.primary)
                         if !model.isNotesAI { ModelRatings(model: model) }
+                        PersonalModelRating(model: model)
                     }
                     .font(.caption).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
@@ -116,7 +117,9 @@ struct ModelDetailView: View {
                 if !model.isNotesAI && model != .speakers {
                     ModelScoreDetail(model: model)
                 }
+                PersonalModelRating(model: model, editable: true)
             }
+            if model == .graniteTurbo { Section { GraniteAcceleration(library: library) } }
             if model == .apple {
                 Section {
                     Label("Apple manages the on-device English speech resources in system settings.", systemImage: "info.circle")

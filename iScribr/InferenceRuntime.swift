@@ -83,6 +83,7 @@ enum RuntimeSelection {
         switch model.spec?.family {
         case "moonshine", nil: return .managed
         case "whisper": return .whisper
+        case "trelis": return .trelis
         case "waveformCTC": return .waveform
         case "cachedRNNT", "parakeetEOU", "tdtCoreML", "unifiedCoreML": return .coreML
         case "crispasr": return .crisp
@@ -113,7 +114,7 @@ enum RuntimeSelection {
     }
 
     static func checkPermit() throws {
-        guard let device = plan?.device, device == .metal || device == .coreMLProvider || device == .all || device == .gpuAndCPU else { return }
+        guard let device = plan?.device, device == .metal || device == .coreMLProvider || device == .all || device == .gpuAndCPU || device == .neuralAndCPU else { return }
         if permit?.invalid == true || WorkloadBudget.constrained {
             throw RetryOnCPU()
         }
@@ -185,16 +186,21 @@ actor InferenceCoordinator {
         let p = ProcessInfo.processInfo
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
         let receipt = model.isLinked ? model.rawValue : (model.spec?.receipt ?? model.rawValue)
+        let encoder = model == .graniteTurbo && ModelCatalog.neuralEngineInstalled(model)
+            ? "granite-1024-v1:" + (model.spec?.neuralEngineFiles?.map(\.checksum).joined() ?? "") : ""
         let identity = [build, p.operatingSystemVersionString, String(p.processorCount),
                         String(p.physicalMemory), String(h.desktop), String(h.metal), String(h.neural), String(RuntimeSelection.coreMLProvider),
-                        RuntimeSelection.runtime(for: model).rawValue, "file-v3", receipt].joined(separator: "|")
+                        RuntimeSelection.runtime(for: model).rawValue, "file-v3", receipt + encoder].joined(separator: "|")
         return prefix(model) + Data(SHA256.hash(data: Data(identity.utf8))).base64EncodedString()
     }
 
     func options(_ model: CaptionModel, on h: ResourceSnapshot) -> [ExecutionPlan] {
         let runtime = RuntimeSelection.runtime(for: model)
         return InferencePolicy.candidates(runtime, work: .file, on: h,
-            coreMLProvider: RuntimeSelection.coreMLProvider, mode: RuntimeSelection.mode)
+            coreMLProvider: RuntimeSelection.coreMLProvider,
+            waveformEncoder: model == .graniteTurbo && ModelCatalog.supportsGraniteEncoder &&
+                ModelCatalog.neuralEngineInstalled(model) && InferencePolicy.admits(bytes: 1_200_000_000, available: h.availableBytes),
+            mode: RuntimeSelection.mode)
     }
 
     func select(_ model: CaptionModel, on h: ResourceSnapshot, duration: Double = 0) -> ExecutionPlan {
@@ -211,6 +217,28 @@ actor InferenceCoordinator {
         guard RuntimeSelection.mode == .automatic, !permitted.constrained, permitted.active else { return plans[0] }
         if let chosen = profiles?[id]?.winner(among: plans, sustained: duration >= 60) { return chosen }
         return InferencePolicy.initialFilePlan(plans, on: permitted)
+    }
+
+    func graniteOperations(for plan: ExecutionPlan, on hardware: ResourceSnapshot) -> String? {
+        profiles?[key(.graniteTurbo, hardware)]?.plannedOperations?[plan.device.rawValue]
+    }
+
+    func graniteSummary(on hardware: ResourceSnapshot) -> String {
+        loadProfiles()
+        guard let profile = profiles?[key(.graniteTurbo, hardware)] else {
+            return "Keep iScribr open and idle for 10 seconds after download or transcription to start the comparison."
+        }
+        let plans = options(.graniteTurbo, on: hardware)
+        guard plans.contains(where: \.isCoreML) else { return "CPU selected under current device conditions." }
+        func label(_ sustained: Bool) -> String {
+            switch profile.winner(among: plans, sustained: sustained)?.device {
+            case .neuralAndCPU: return "Neural Engine + CPU"
+            case .gpuAndCPU: return "GPU + CPU"
+            case .all: return "Core ML automatic"
+            default: return "CPU"
+            }
+        }
+        return "Short files · \(label(false))\nFiles of a minute or longer · \(label(true))"
     }
 
     func prefersSerial(_ model: CaptionModel, on h: ResourceSnapshot, duration: Double) -> Bool {
@@ -240,6 +268,7 @@ actor InferenceCoordinator {
         let id = key(model, h)
         _ = select(model, on: h)
         guard !recovery.snapshot(h, at: ProcessInfo.processInfo.systemUptime).constrained else { return false }
+        if model == .graniteTurbo && !options(model, on: h).contains(where: \.isCoreML) { return false }
         return profiles?[id] == nil && !rejected.contains(id)
     }
 

@@ -27,7 +27,7 @@ struct ExportSelectionPage: View {
     var body: some View {
         List {
             Section {
-                Text(sources.count == 1 ? (sources.first?.transcript.title ?? "Transcript") : "\(sources.count) files")
+                FilteredText(sources.count == 1 ? (sources.first?.transcript.title ?? "Transcript") : "\(sources.count) files")
                     .font(.headline)
             }
             if hasUploads && !AppLayout.isDesktop {

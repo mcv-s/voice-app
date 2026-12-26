@@ -4,6 +4,7 @@ cd "$(dirname "$0")/.."
 build_dir="$PWD/build/llama-device-arm64"
 framework=Frameworks/llama.xcframework/ios-arm64/llama.framework
 xcrun --sdk iphoneos clang -dynamiclib -target arm64-apple-ios16.4 -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" \
+    "$build_dir/trelis.o" "$build_dir/tools/mtmd/libmtmd.a" "$build_dir/vendor/hash/libvendor-hash.a" \
     -Wl,-force_load,"$build_dir/src/libllama.a" \
     -Wl,-force_load,"$build_dir/ggml/src/libggml.a" \
     -Wl,-force_load,"$build_dir/ggml/src/libggml-base.a" \

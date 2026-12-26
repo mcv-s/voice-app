@@ -115,7 +115,7 @@ struct DesktopRecordingsView: View {
             List(selection: $selected) {
                 ForEach(recordings) { item in
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(item.title).font(.headline).lineLimit(2)
+                        FilteredText(item.title).font(.headline).lineLimit(2)
                         Text(item.date.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundColor(.secondary)
                         Text(mediaTime(item.duration)).font(.caption.monospacedDigit()).foregroundColor(.secondary)
                     }.padding(.vertical, 6).tag(item.id)

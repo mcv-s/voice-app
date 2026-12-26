@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 #if os(macOS)
 import AppKit
 #endif
@@ -34,12 +35,12 @@ private final class CalibrationAudio: @unchecked Sendable {
 }
 
 @MainActor
-final class InferenceCalibration {
+final class InferenceCalibration: ObservableObject {
     static let shared = InferenceCalibration()
     private var task: Task<Void, Never>?
     private var generation = UUID()
 
-    private(set) var running = false
+    @Published private(set) var running = false
     private var lastInput = -Double.infinity
     func interacted() {
         lastInput = ProcessInfo.processInfo.systemUptime
@@ -73,7 +74,7 @@ final class InferenceCalibration {
 
     func schedule(_ model: CaptionModel) {
         guard RuntimeSelection.mode == .automatic,
-              [.sherpa, .waveform, .whisper, .crisp, .coreML].contains(RuntimeSelection.runtime(for: model)) else { return }
+              [.sherpa, .waveform, .trelis, .whisper, .crisp, .coreML].contains(RuntimeSelection.runtime(for: model)) else { return }
         let previous = task
         previous?.cancel()
         let token = UUID()
@@ -84,9 +85,10 @@ final class InferenceCalibration {
             do {
                 // A completed file isn't proof the user is idle. Recheck after
                 // every interaction, and cancel active work on the next input.
+                let idleSeconds: Double = model == .graniteTurbo ? 10 : 30
                 repeat {
-                    try await Task.sleep(for: .seconds(30))
-                } while ProcessInfo.processInfo.systemUptime - lastInput < 30
+                    try await Task.sleep(for: .seconds(idleSeconds))
+                } while ProcessInfo.processInfo.systemUptime - lastInput < idleSeconds
                 running = true
                 defer { running = false }
                 let h = await HardwareMonitor.snapshot()
@@ -96,7 +98,10 @@ final class InferenceCalibration {
                 let audio = CalibrationAudio()
                 let synth = AVSpeechSynthesizer()
                 defer { synth.stopSpeaking(at: .immediate); audio.discard() }
-                let phrase = AVSpeechUtterance(string: "The meeting starts on Saturday morning. Please bring your notebook.")
+                let sentence = "The meeting starts on Saturday morning. Please bring your notebook."
+                let phrase = AVSpeechUtterance(string: model == .graniteTurbo
+                    ? sentence + " The office is on the second floor. We will discuss the new schedule and make a plan for the next meeting."
+                    : sentence)
                 phrase.voice = AVSpeechSynthesisVoice(language: "en-US")
                 synth.write(phrase) { audio.write($0) }
                 for _ in 0..<100 where !audio.complete { try await Task.sleep(for: .milliseconds(50)) }
@@ -117,7 +122,7 @@ final class InferenceCalibration {
         var profile = Calibration()
         var reference: FileTranscription?
         let plans = await coordinator.options(model, on: hardware)
-        let deadline = ProcessInfo.processInfo.systemUptime + 90
+        let deadline = ProcessInfo.processInfo.systemUptime + (model == .graniteTurbo ? 180 : 90)
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -182,6 +187,17 @@ final class InferenceCalibration {
             } catch is CancellationError { throw CancellationError() }
             catch { /* Device calibration remains valid if the preparation comparison is unavailable. */ }
             await worker.releaseModel()
+        }
+        try Task.checkCancellation()
+        if model == .graniteTurbo {
+            var counts: [String: String] = [:]
+            for sustained in [false, true] {
+                guard let winner = profile.winner(among: plans, sustained: sustained), winner.isCoreML,
+                      counts[winner.device.rawValue] == nil else { continue }
+                try Task.checkCancellation()
+                counts[winner.device.rawValue] = await GraniteEncoder.placement(for: winner)
+            }
+            profile.plannedOperations = counts
         }
         try Task.checkCancellation()
         try await coordinator.store(profile, model: model, on: hardware)

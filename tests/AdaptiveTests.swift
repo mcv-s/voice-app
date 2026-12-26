@@ -421,6 +421,41 @@ struct AdaptiveTests {
         recoveryPeriod.restrict(at: 4)
         precondition(recoveryPeriod.snapshot(h, at: 17).constrained)
         precondition(!recoveryPeriod.snapshot(h, at: 19).constrained)
+        let features = try GraniteFeatures.extract([Float](repeating: 0, count: 1120))
+        precondition(features.count == 1280)
+        for i in features.indices { precondition(features[i] == (i % 160 < 80 ? -1.5 : 0)) }
+        let short = try GraniteFeatures.extract([Float](repeating: 0, count: 1119))
+        precondition(short.isEmpty)
+        var impulse = [Float](repeating: 0, count: 16_000)
+        impulse[8000] = 1
+        let burst = try GraniteFeatures.extract(impulse)
+        precondition(burst.count == 50 * 320)
+        precondition(burst[50 * 160 + 20] > burst[49 * 160 + 20])
+        precondition(abs(burst[50 * 160 + 100]) < 0.0001 && burst[49 * 160 + 100] > 0)
+        do {
+            _ = try GraniteFeatures.extract([Float](repeating: 0, count: 1025 * 320))
+            preconditionFailure("Oversized Granite window accepted")
+        } catch is CaptionError {}
+        func granite(_ snapshot: ResourceSnapshot, work: InferenceWork = .file) -> [ExecutionPlan] {
+            InferencePolicy.candidates(.waveform, work: work, on: snapshot, waveformEncoder: true)
+        }
+        let devices = granite(h)
+        precondition(devices[0].device == .cpu && devices.filter(\.isCoreML).map(\.device) == [.neuralAndCPU, .gpuAndCPU, .all])
+        precondition(plans(.waveform).allSatisfy { !$0.isCoreML })
+        precondition(granite(h, work: .live).allSatisfy { !$0.isCoreML })
+        precondition(plans(.trelis).contains(where: \.useGPU) && plans(.trelis, .live).allSatisfy { !$0.useGPU })
+        var background = h
+        background.active = false
+        precondition(granite(background).allSatisfy { $0.device == .cpu })
+        var verified = Calibration()
+        for _ in 0..<3 {
+            for plan in devices {
+                verified.record(plan.device == .neuralAndCPU ? 0.4 : 1, for: plan)
+            }
+        }
+        precondition(verified.winner(among: devices)?.device == .neuralAndCPU)
+        precondition(verified.winner(among: granite(background))?.device == .cpu)
+        print("PASS Granite masked features, hardware selection, CPU fallback and Trelis file-only Metal policy")
         let candidates = plans(.whisper)
         precondition(candidates.first == ExecutionPlan(device: .cpu, threads: 2))
         precondition(candidates.contains(ExecutionPlan(device: .metal, threads: 2)))

@@ -1,5 +1,26 @@
 import SwiftUI
 
+struct ProfanityFilterSetting: View {
+    @AppStorage(ProfanityFilter.key) private var enabled = ProfanityFilter.defaultEnabled
+
+    var body: some View {
+        Toggle("Filter curse words", isOn: $enabled)
+        Text(verbatim: "Replace common English swear words with **** in captions, transcripts, copies and text exports. Audio and original transcripts in your library and iCloud stay unchanged.")
+            .font(.footnote).foregroundStyle(.secondary)
+    }
+}
+
+struct FilteredText: View {
+    private let text: String
+    @AppStorage(ProfanityFilter.key) private var enabled = ProfanityFilter.defaultEnabled
+
+    init(_ text: String) { self.text = text }
+
+    var body: some View {
+        Text(verbatim: ProfanityFilter.apply(text, enabled: enabled))
+    }
+}
+
 /// One preview per serial queue. Updates never enter the persisted job or iCloud.
 @MainActor
 final class TranscriptionPreview: ObservableObject {
@@ -59,12 +80,12 @@ struct TranscriptionProgressView: View {
                             let document = preview.document
                             LazyVStack(alignment: .leading, spacing: 8) {
                                 ForEach(document.pages.indices, id: \.self) { index in
-                                    Text(document.pages[index]).frame(maxWidth: .infinity, alignment: .leading)
+                                    FilteredText(document.pages[index]).frame(maxWidth: .infinity, alignment: .leading)
                                 }
-                                if !document.draft.isEmpty { Text(document.draft) }
+                                if !document.draft.isEmpty { FilteredText(document.draft) }
                             }.font(.title2).lineSpacing(8).textSelection(.enabled)
                         } else if let text = job.message, !text.isEmpty {
-                            Text(text).font(.title2).lineSpacing(8).textSelection(.enabled)
+                            FilteredText(text).font(.title2).lineSpacing(8).textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         } else if job.status == .transcribing {
                             Text("Preparing audio…").foregroundColor(.secondary)

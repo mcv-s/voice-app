@@ -8,10 +8,22 @@ struct TranscriptDocument {
         var wordRanges: [NSRange]
     }
     private(set) var text: String
-    private var spans: [Span]
+    private var spans: [Span] = []
+    private struct Mask {
+        var original: NSRange
+        var visible: NSRange
+    }
+    private var masks: [Mask] = []
+    private var filtered: String?
+    var displayedText: String { filtered ?? text }
 
-    init(text: String, cues: [TranscriptCue]) {
+    init(text: String, cues: [TranscriptCue], filter: Bool = false) {
         self.text = text
+        updateCues(cues)
+        if filter { setFilter(true) }
+    }
+
+    mutating func updateCues(_ cues: [TranscriptCue]) {
         let source = text as NSString
         var offset = 0
         spans = cues.compactMap { cue in
@@ -30,6 +42,39 @@ struct TranscriptDocument {
         }
     }
 
+    // Keep native UTF-16 offsets separate from the untouched text and timing metadata.
+    mutating func setFilter(_ enabled: Bool) {
+        masks.removeAll(keepingCapacity: true)
+        filtered = nil
+        guard enabled else { return }
+        let original = text as NSString
+        var result = "", cursor = 0, shift = 0
+        for match in ProfanityFilter.words.matches(in: text, range: NSRange(location: 0, length: original.length)) {
+            let visible = NSRange(location: match.range.location + shift, length: ProfanityFilter.mask.utf16.count)
+            masks.append(Mask(original: match.range, visible: visible))
+            result += original.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
+            result += ProfanityFilter.mask
+            cursor = NSMaxRange(match.range)
+            shift += visible.length - match.range.length
+        }
+        if !masks.isEmpty { filtered = result + original.substring(from: cursor) }
+    }
+
+    // Playback only looks up the two boundaries of the current highlight.
+    private func visibleOffset(_ offset: Int, end: Bool) -> Int {
+        var low = 0, high = masks.count
+        while low < high {
+            let middle = (low + high) / 2
+            if masks[middle].original.location < offset { low = middle + 1 }
+            else { high = middle }
+        }
+        guard low > 0 else { return offset }
+        let mask = masks[low - 1]
+        let distance = offset - NSMaxRange(mask.original)
+        if distance < 0 { return end ? NSMaxRange(mask.visible) : mask.visible.location }
+        return NSMaxRange(mask.visible) + distance
+    }
+
     var cues: [TranscriptCue] {
         let source = text as NSString
         return spans.compactMap { span in
@@ -40,6 +85,13 @@ struct TranscriptDocument {
     }
 
     func activeRange(at position: Double) -> NSRange? {
+        guard let raw = originalRange(at: position) else { return nil }
+        guard !masks.isEmpty else { return raw }
+        let start = visibleOffset(raw.location, end: false)
+        return NSRange(location: start, length: visibleOffset(NSMaxRange(raw), end: true) - start)
+    }
+
+    private func originalRange(at position: Double) -> NSRange? {
         // Cues are chronological. Playback ticks do not scan or rebuild the full document.
         var lower = 0, upper = spans.count
         while lower < upper {
@@ -64,6 +116,45 @@ struct TranscriptDocument {
     }
 
     mutating func replace(_ range: NSRange, with replacement: String) {
+        guard let filtered else { replaceOriginal(range, with: replacement); return }
+        let visible = filtered as NSString
+        guard range.location >= 0, range.length >= 0, NSMaxRange(range) <= visible.length else { return }
+
+        // Only a direct edit of a mask replaces its underlying word. Unedited masks round-trip.
+        var start = range.location, finish = NSMaxRange(range)
+        var prefix = "", suffix = ""
+        let delta = replacement.utf16.count - range.length
+        var shift = 0
+        masks = masks.compactMap { mask in
+            let left = mask.visible.location, right = NSMaxRange(mask.visible)
+            let difference = mask.original.length - mask.visible.length
+            if right <= range.location {
+                start += difference
+                finish += difference
+                return mask
+            }
+            if left >= NSMaxRange(range) {
+                var moved = mask
+                moved.visible.location += delta
+                moved.original.location += delta - shift
+                return moved
+            }
+            if range.location > left {
+                prefix = String(repeating: "*", count: range.location - left)
+                start = mask.original.location
+            }
+            if NSMaxRange(range) < right {
+                suffix = String(repeating: "*", count: right - NSMaxRange(range))
+                finish = NSMaxRange(mask.original)
+            } else { finish += difference }
+            shift += difference
+            return nil
+        }
+        replaceOriginal(NSRange(location: start, length: finish - start), with: prefix + replacement + suffix)
+        self.filtered = masks.isEmpty ? nil : visible.replacingCharacters(in: range, with: replacement)
+    }
+
+    private mutating func replaceOriginal(_ range: NSRange, with replacement: String) {
         let source = text as NSString
         guard range.location >= 0, range.length >= 0, NSMaxRange(range) <= source.length else { return }
         let inserted = (replacement as NSString).length
@@ -107,6 +198,7 @@ struct TranscriptDocument {
 
     /// Reconciles native undo, dictation and marked-text changes if UIKit bypasses shouldChangeText.
     mutating func reconcile(_ value: String) {
+        let text = displayedText
         guard value != text else { return }
         let prefix = text.commonPrefix(with: value)
         var oldEnd = text.endIndex, newEnd = value.endIndex

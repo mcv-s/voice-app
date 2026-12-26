@@ -1,5 +1,56 @@
 import Foundation
 
+enum ProfanityFilter {
+    static let key = "filterCurseWords"
+    static let defaultEnabled = true
+    static var enabled: Bool { UserDefaults.standard.object(forKey: key) as? Bool ?? defaultEnabled }
+    static let mask = "****"
+
+    // Match whole words, including common British and American variants. Keep punctuation intact.
+    static let words = try! NSRegularExpression(
+        pattern: #"""
+        \b(?:
+            (?:mother|mutha)?fuck(?:s|ed|ers?|ing|in|ups?|wits?|heads?|faces?)?
+            | (?:bull|horse|dog|chicken|bat)?shit(?:s|ty|ting|ted|ters?|heads?|bags?)?
+            | shite|shat|asses|arses|(?:ass|arse)(?:holes?|wipes?)?
+            | bitch(?:es|y|ing|ed)?|bastards?|cunts?|twats?|wank(?:s|ed|ing|ers?)?
+            | bollocks?|bugger(?:s|ed|ing)?|bloody|piss(?:es|ed|ing|y)?|crap(?:s|py|ped|ping)?
+            | (?:god)?damn(?:s|ed|ing|it)?|hell|dick(?:s|heads?)?|pricks?|cocksuckers?
+            | douchebags?|sluts?|whores?
+        )\b
+        """#,
+        options: [.caseInsensitive, .allowCommentsAndWhitespace]
+    )
+
+    static func apply(_ text: String, enabled: Bool = ProfanityFilter.enabled) -> String {
+        guard enabled, !text.isEmpty else { return text }
+        return words.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: text.utf16.count), withTemplate: mask)
+    }
+
+    // A JSON share includes previous text and individual timed words as well as the visible transcript.
+    static func forExport(_ source: Transcript) -> Transcript {
+        guard enabled else { return source }
+        var result = source
+        func filtered(_ text: String) -> String { apply(text, enabled: true) }
+        result.text = filtered(source.text)
+        result.generatedTitle = source.generatedTitle.map(filtered)
+        result.summary = source.summary.map(filtered)
+        result.originalText = source.originalText.map(filtered)
+        result.audioFile = source.audioFile.map(filtered)
+        result.cues = source.cues?.map { cue in
+            var copy = cue
+            copy.text = filtered(cue.text)
+            copy.words = cue.words?.map { word in
+                var copy = word
+                copy.text = filtered(word.text)
+                return copy
+            }
+            return copy
+        }
+        return result
+    }
+}
+
 struct Transcript: Identifiable, Codable, Equatable, Sendable {
     var id = UUID()
     var date = Date()
@@ -56,12 +107,13 @@ struct TranscriptCue: Codable, Sendable, Equatable {
 enum TranscriptExports {
     static func vtt(_ transcript: Transcript) -> String {
         let source = transcript.cues?.isEmpty == false ? transcript.cues! : [TranscriptCue(start: 0, end: max(0.001, transcript.duration), text: transcript.text)]
+        let filter = ProfanityFilter.enabled
         var previous = 0.0
         let cues = source.enumerated().map { index, cue in
             let start = max(previous, max(0, cue.start))
             let end = max(start + 0.001, cue.end)
             previous = end
-            let text = cue.text.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;")
+            let text = ProfanityFilter.apply(cue.text, enabled: filter).replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;")
             let spoken = cue.speaker.map { "<v Speaker \($0 + 1)>\(text)</v>" } ?? text
             return "\(index + 1)\n\(timestamp(start)) --> \(timestamp(end))\n\(spoken)\n"
         }
@@ -70,10 +122,10 @@ enum TranscriptExports {
     static func markdown(_ transcript: Transcript) -> String {
         let title = transcript.title.replacingOccurrences(of: "\n", with: " ")
         let summary = transcript.summary.map { "## Summary\n\n\($0)\n\n## Transcript\n\n" } ?? ""
-        return "# \(title)\n\n\(summary)\(transcript.text)\n"
+        return ProfanityFilter.apply("# \(title)\n\n\(summary)\(transcript.text)\n")
     }
     static func filename(_ transcript: Transcript) -> String {
-        let safe = transcript.title.map { $0.isLetter || $0.isNumber || " -_".contains($0) ? $0 : "_" }
+        let safe = ProfanityFilter.apply(transcript.title).map { $0.isLetter || $0.isNumber || " -_".contains($0) ? $0 : "_" }
         return String(String(safe).prefix(80)).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Transcript" : String(String(safe).prefix(80))
     }
     private static func timestamp(_ seconds: Double) -> String {
@@ -111,24 +163,25 @@ enum ExportFormat: String, CaseIterable, Identifiable, Codable, Sendable {
 extension TranscriptExports {
     static func data(_ transcript: Transcript, format: ExportFormat) throws -> Data {
         switch format {
-        case .txt: return Data(transcript.text.utf8)
+        case .txt: return Data(ProfanityFilter.apply(transcript.text).utf8)
         case .md: return Data(markdown(transcript).utf8)
         case .vtt: return Data(vtt(transcript).utf8)
         case .srt: return Data(srt(transcript).utf8)
         case .json:
             let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]; encoder.dateEncodingStrategy = .iso8601
-            return try encoder.encode(transcript)
+            return try encoder.encode(ProfanityFilter.forExport(transcript))
         default: throw CaptionError.message("Choose a transcript file type.")
         }
     }
     static func srt(_ transcript: Transcript) -> String {
         let cues = transcript.cues?.isEmpty == false ? transcript.cues! : [TranscriptCue(start: 0, end: max(0.001, transcript.duration), text: transcript.text)]
+        let filter = ProfanityFilter.enabled
         var previous = 0.0
         return cues.enumerated().map { index, cue in
             let start = max(previous, max(0, cue.start)), end = max(start + 0.001, cue.end)
             previous = end
             let speaker = cue.speaker.map { "Speaker \($0 + 1): " } ?? ""
-            return "\(index + 1)\n\(srtTimestamp(start)) --> \(srtTimestamp(end))\n\(speaker)\(cue.text)\n"
+            return "\(index + 1)\n\(srtTimestamp(start)) --> \(srtTimestamp(end))\n\(speaker)\(ProfanityFilter.apply(cue.text, enabled: filter))\n"
         }.joined(separator: "\n")
     }
     private static func srtTimestamp(_ seconds: Double) -> String {

@@ -51,6 +51,7 @@ struct UploadModelPicker: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(model.title).font(.headline).foregroundStyle(.primary)
                         ModelRatings(model: model)
+                        PersonalModelRating(model: model)
                     }.font(.caption).foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
                 }.buttonStyle(.plain).disabled(library.isPending(model))
