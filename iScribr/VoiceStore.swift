@@ -341,7 +341,7 @@ final class VoiceStore: ObservableObject {
                     let input = self.audio.microphoneSnapshot()
                     guard !Task.isCancelled else { return }
                     let backlog = self.audio.backlog
-                    PerformanceTrace.shared.meter(input.decibels, backlog: backlog, microphone: self.audio.diagnosticInput)
+                    PerformanceTrace.shared.meter(input.peakDecibels, backlog: backlog, microphone: self.audio.diagnosticInput)
                     if self.correctionModel != nil && backlog >= LiveBuffer.rate / 2 {
                         await session.checkPressure()
                         guard !Task.isCancelled else { return }
@@ -756,9 +756,11 @@ final class VoiceStore: ObservableObject {
         guard recording else { return }
         asksToKeepStoppedRecording = askToKeep
         Logger(subsystem: Bundle.main.bundleIdentifier ?? "com.iscribr.app", category: "capture").notice("Stopping capture: \(reason, privacy: .public)")
-        elapsed = Double(audio.microphoneSnapshot().convertedFrames) / 16000
         preparingLiveCaptions = false
         recording = false; busy = true; audio.stop(); meter?.cancel()
+        let finalInput = audio.microphoneSnapshot()
+        elapsed = Double(finalInput.convertedFrames) / 16000
+        PerformanceTrace.shared.meter(finalInput.peakDecibels, backlog: audio.backlog, microphone: audio.diagnosticInput)
         if let liveSession { Task { await liveSession.stop() } }
         recordingMeter.update(level: 0, elapsed: elapsed, hint: recordingMeter.reading.hint)
         status = "Finishing…"

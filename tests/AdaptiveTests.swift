@@ -428,12 +428,35 @@ struct AdaptiveTests {
         precondition(plans(.whisper, .live).first?.device == .cpu)
         precondition(plans(.sherpa).allSatisfy { $0.device == .cpu })
         precondition(InferencePolicy.candidates(.sherpa, work: .file, on: h, coreMLProvider: true).contains { $0.device == .coreMLProvider })
+        func initialDevice(_ plans: [ExecutionPlan]) -> ExecutionDevice {
+            InferencePolicy.initialFilePlan(plans, on: h).device
+        }
+        func liveSherpa(_ verified: Bool = true, mode: InferenceMode = .automatic) -> ExecutionDevice {
+            InferencePolicy.liveSherpa(on: h, verified: verified, mode: mode).device
+        }
+        precondition(initialDevice(candidates) == .metal && initialDevice(plans(.sherpa)) == .cpu)
+        precondition(initialDevice(InferencePolicy.candidates(.sherpa, work: .file, on: h, coreMLProvider: true)) == .coreMLProvider)
+        precondition(liveSherpa() == .coreMLProvider && liveSherpa(false) == .cpu)
+        precondition(liveSherpa(mode: .observe) == .cpu && liveSherpa(mode: .legacy) == .cpu)
+        h.neural = false
+        precondition(liveSherpa() == .cpu)
+        h.neural = true
+        h.hot = true
+        precondition(liveSherpa() == .cpu && initialDevice(plans(.whisper)) == .cpu)
+        h.hot = false
+        h.memoryPressure = true
+        precondition(liveSherpa() == .cpu && initialDevice(plans(.whisper)) == .cpu)
+        h.memoryPressure = false
+        h.lowPower = true
+        precondition(liveSherpa() == .cpu && initialDevice(plans(.whisper)) == .cpu)
+        h.lowPower = false
         precondition(plans(.coreML).first?.device == .neuralAndCPU)
         precondition(plans(.managed).first?.device == .managed)
         precondition(plans(.llama, .notes).first?.device == .metal)
         precondition(InferencePolicy.candidates(.whisper, work: .file, on: h, mode: .legacy).first?.threads == 2)
         h.active = false
         precondition(plans(.whisper).first?.device == .cpu && plans(.coreML).first?.device == .cpu)
+        precondition(liveSherpa() == .cpu && initialDevice(plans(.whisper)) == .cpu)
         h.active = true; h.desktop = true
         precondition(plans(.whisper).first?.threads == 6)
         h.lowPower = true

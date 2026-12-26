@@ -28,20 +28,46 @@ actor StreamingRecognizer {
     private var segmentStart = 0
     private var finished = false
 
-    func start(model: CaptionModel = .zipformer) throws {
-        if recognizer == nil { try load(model: model) }
+    func start(model: CaptionModel = .zipformer, live: Bool = false) async throws {
+        if recognizer == nil {
+            if live && RuntimeSelection.plan == nil {
+                try await loadLive(model)
+            } else {
+                let plan = RuntimeSelection.local(.sherpa, work: .live)
+                try load(model: model, plan: plan, provider: plan.provider)
+            }
+        }
         if let stream { SherpaOnnxDestroyOnlineStream(stream) }
         stream = SherpaOnnxCreateOnlineStream(recognizer)
         guard stream != nil else { throw CaptionError.message("Couldn't create the caption stream.") }
         committed = []; segment = 0; lastPartial = ""; finished = false; acceptedFrames = 0; segmentStart = 0
     }
 
-    private func load(model: CaptionModel) throws {
+    private func loadLive(_ model: CaptionModel) async throws {
+        // A live stream can outlive the foreground. Restrict the ONNX provider
+        // to CPU + ANE so screen lock never requires a GPU-backed session.
+        let config = Bundle.main.url(forResource: "SherpaLive", withExtension: "txt")
+        let plan = InferencePolicy.liveSherpa(on: await HardwareMonitor.snapshot(),
+            verified: RuntimeSelection.coreMLProvider && config != nil, mode: RuntimeSelection.mode)
+        var selected = plan
+        if plan.device == .coreMLProvider, let config {
+            do {
+                try load(model: model, plan: plan, provider: "coreml:" + config.path)
+            } catch is RetryOnCPU {
+                selected = plan.cpuFallback
+            }
+        }
+        if selected.device == .cpu { try load(model: model, plan: selected, provider: selected.provider) }
+        #if os(iOS)
+        PerformanceTrace.shared.route(selected, fallback: selected != plan)
+        #endif
+    }
+
+    private func load(model: CaptionModel, plan: ExecutionPlan, provider: String) throws {
         let ctc = model.spec?.family == "nemoCTC"
         let roles = ctc ? ["model", "tokens"] : ["encoder", "decoder", "joiner", "tokens"]
         let paths = try roles.map { try ModelCatalog.file(model, role: $0).path }
-        let plan = RuntimeSelection.local(.sherpa, work: .live)
-        let strings = (paths + [plan.provider, "greedy_search"]).map { strdup($0)! }
+        let strings = (paths + [provider, "greedy_search"]).map { strdup($0)! }
         defer { strings.forEach { free($0) } }
         var config = SherpaOnnxOnlineRecognizerConfig()
         config.feat_config.sample_rate = 16000

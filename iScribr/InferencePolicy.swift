@@ -78,6 +78,19 @@ enum InferencePolicy {
         return result
     }
 
+    // Calibration always measures the reference first. A foreground job need not
+    // wait for an idle calibration session to use an eligible device.
+    static func initialFilePlan(_ plans: [ExecutionPlan], on hardware: ResourceSnapshot) -> ExecutionPlan {
+        guard hardware.active, !hardware.desktop, !hardware.constrained else { return plans[0] }
+        return plans.first { $0.device == .metal || $0.device == .coreMLProvider } ?? plans[0]
+    }
+
+    static func liveSherpa(on h: ResourceSnapshot, verified: Bool, mode: InferenceMode) -> ExecutionPlan {
+        let cpu = candidates(.sherpa, work: .live, on: h, mode: mode)[0]
+        guard verified, mode == .automatic, h.active, h.neural, !h.desktop, !h.constrained else { return cpu }
+        return ExecutionPlan(device: .coreMLProvider, threads: cpu.threads)
+    }
+
     static func admits(bytes: Int64, available: UInt64?) -> Bool {
         guard let available, bytes > 0 else { return true }
         // A lower bound for a fresh load, never an estimate of peak allocation.

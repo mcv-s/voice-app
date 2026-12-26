@@ -244,6 +244,7 @@ enum ModelCatalog {
     }
 }
 
+#if !os(iOS)
 private final class ModelDownloadTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let destination: URL
     private let asset: ModelAsset
@@ -365,6 +366,7 @@ private final class LinkedModelDownloadTransfer: NSObject, URLSessionDownloadDel
     }
 }
 
+#endif
 @MainActor
 final class ModelLibrary: ObservableObject {
     @Published private(set) var downloading: CaptionModel?
@@ -376,17 +378,28 @@ final class ModelLibrary: ObservableObject {
     func report(_ reason: String) { message = reason; issue = reason }
     @Published private(set) var queued: [CaptionModel] = []
     private var requests: [CaptionModel: [(UUID, @MainActor (Bool) -> Void)]] = [:]
+#if os(iOS)
+    private var linkedCompletion: CheckedContinuation<CaptionModel, Error>?
+    private var linkedID: CaptionModel?
+#else
     private var task: Task<Void, Never>?
     private var linkedImport: Task<CaptionModel, Error>?
     private var linkedImportID: String?
+#endif
     @Published private(set) var importingLinkedModel = false
     @Published private(set) var linkedModelProgress: Double?
     @Published private(set) var linkedModelStatus = ""
 
     func importLinkedModel(name: String, address: String) async throws -> CaptionModel {
+#if os(iOS)
+        guard downloading == nil, queued.isEmpty, !importingLinkedModel else {
+            throw CaptionError.message("Wait for the current model download to finish.")
+        }
+#else
         guard task == nil, linkedImport == nil else {
             throw CaptionError.message("Wait for the current model download to finish.")
         }
+#endif
         let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else { throw CaptionError.message("Enter a model name.") }
         guard var link = URLComponents(string: address.trimmingCharacters(in: .whitespacesAndNewlines)),
@@ -399,6 +412,19 @@ final class ModelLibrary: ObservableObject {
         }
         guard let url = link.url else { throw CaptionError.message("The GGUF link is invalid.") }
         let model = CaptionModel.linked(UUID())
+#if os(iOS)
+        return try await withCheckedThrowingContinuation { continuation in
+            linkedCompletion = continuation
+            do { try BackgroundModelDownloads.shared.enqueue(.init(model, link: url, title: title)) }
+            catch { linkedCompletion = nil; continuation.resume(throwing: error) }
+        }
+#else
+        return try await importForeground(model, title: title, url: url)
+#endif
+    }
+
+#if !os(iOS)
+    private func importForeground(_ model: CaptionModel, title: String, url: URL) async throws -> CaptionModel {
         let staging = ModelCatalog.root.appendingPathComponent(".download-" + model.id, isDirectory: true)
         linkedImportID = model.id
         importingLinkedModel = true
@@ -468,6 +494,11 @@ final class ModelLibrary: ObservableObject {
     private var transfer: URLSession?
     private var assetToken: UUID?
 
+#else
+    func cancelLinkedModelImport() {
+        if let linkedID { BackgroundModelDownloads.shared.cancel(linkedID) }
+    }
+#endif
     func isPending(_ model: CaptionModel) -> Bool { downloading == model || queued.contains(model) }
     init(prepareStorage: Bool = true) {
         guard prepareStorage else { return }
@@ -492,10 +523,13 @@ final class ModelLibrary: ObservableObject {
                 try spec.receipt.write(to: folder.appendingPathComponent("installed.txt"), atomically: true, encoding: .utf8)
             } catch { message = "Previous Whisper download couldn't be migrated: " + error.localizedDescription }
         }
-        // Staging directories never count as installed. Clear interrupted downloads.
+        // Retire legacy foreground staging only. Background tasks own .transfer-* folders.
         if let urls = try? FileManager.default.contentsOfDirectory(at: ModelCatalog.root, includingPropertiesForKeys: nil) {
             for url in urls where url.lastPathComponent.hasPrefix(".download-") { try? FileManager.default.removeItem(at: url) }
         }
+        #if os(iOS)
+        BackgroundModelDownloads.shared.connect(self)
+        #endif
     }
     func download(_ model: CaptionModel, completion: @escaping @MainActor () -> Void = {}) {
         enqueue(model, id: UUID()) { success in if success { completion() } }
@@ -514,10 +548,23 @@ final class ModelLibrary: ObservableObject {
             return
         }
         requests[model, default: []].append((id, completion))
+#if os(iOS)
+        do { try BackgroundModelDownloads.shared.enqueue(.init(model)) }
+        catch {
+            report(error.localizedDescription)
+            for (_, callback) in requests.removeValue(forKey: model) ?? [] { callback(false) }
+        }
+#else
         if !queued.contains(model), downloading != model || cancelling { queued.append(model) }
         startNextDownload()
+#endif
     }
 
+#if os(iOS)
+    func cancelDownload(_ model: CaptionModel? = nil) {
+        if let model = model ?? downloading { BackgroundModelDownloads.shared.cancel(model) }
+    }
+#else
     private func startNextDownload() {
         guard task == nil, linkedImport == nil else { return }
         guard let model = queued.first else {
@@ -557,6 +604,7 @@ final class ModelLibrary: ObservableObject {
         }
     }
 
+#endif
     func install(_ model: CaptionModel) async {
         let id = UUID()
         await withTaskCancellationHandler {
@@ -569,10 +617,15 @@ final class ModelLibrary: ObservableObject {
                 guard let index = self.requests[model]?.firstIndex(where: { $0.0 == id }),
                       let request = self.requests[model]?.remove(at: index) else { return }
                 request.1(false)
+                // On iOS a suspended upload or disappearing view only detaches its
+                // observer. Only an explicit download cancellation stops the transfer.
+                #if !os(iOS)
                 if self.requests[model]?.isEmpty == true { self.cancelDownload(model) }
+                #endif
             }
         }
     }
+#if !os(iOS)
     private func performInstall(_ model: CaptionModel) async {
         guard let spec = model.spec else { return }
         progress = 0; message = "Downloading \(model.title)…"
@@ -665,10 +718,18 @@ final class ModelLibrary: ObservableObject {
         }
     }
 
+#endif
     func prepareNeuralEngine(for model: CaptionModel) {
         guard model.spec?.neuralEngineFiles != nil, HardwareMonitor.neural, ModelCatalog.installed(model) else { return }
         Task {
+            #if os(iOS)
+            if !ModelCatalog.neuralEngineInstalled(model) {
+                try? BackgroundModelDownloads.shared.enqueue(.init(model, neural: true))
+                return
+            }
+            #else
             await NeuralEngineDownloads.shared.prepare(model)
+            #endif
             if model == .senseVoice, ModelCatalog.neuralEngineInstalled(model), await RuntimeSelection.coreML(.file) == .cpuAndNeuralEngine {
                 await SenseVoiceNeuralCache.shared.prepare(directory: ModelCatalog.neuralEngineDirectory(model))
             }
@@ -678,6 +739,9 @@ final class ModelLibrary: ObservableObject {
     func remove(_ model: CaptionModel) {
         InferenceCalibration.shared.cancel()
         guard model.spec != nil, downloading != model else { return }
+        #if os(iOS)
+        BackgroundModelDownloads.shared.cancel(model, neural: true)
+        #endif
         let title = model.title
         do {
             try FileManager.default.removeItem(at: ModelCatalog.directory(model))
@@ -691,13 +755,21 @@ final class ModelLibrary: ObservableObject {
         }
         catch { message = error.localizedDescription }
     }
-    func didReset() { cancelLinkedModelImport(); message = ""; issue = nil; revision += 1 }
+    func didReset() {
+        #if os(iOS)
+        BackgroundModelDownloads.shared.reset()
+        #else
+        cancelLinkedModelImport()
+        #endif
+        message = ""; issue = nil; revision += 1
+    }
     var downloadedBytes: Int64 { CaptionModel.allCases.filter { $0.spec != nil && ModelCatalog.installed($0) }.reduce(0) { $0 + ($1.spec?.bytes ?? 0) } }
 
     nonisolated static func verify(_ url: URL, asset: ModelAsset) throws {
         let handle = try FileHandle(forReadingFrom: url); defer { try? handle.close() }
         var sha = SHA256(); var crc: UInt32 = 0xffffffff; var size: Int64 = 0
         while let data = try handle.read(upToCount: 1_048_576), !data.isEmpty {
+            try Task.checkCancellation()
             size += Int64(data.count)
             if asset.checksumType == "sha256" { sha.update(data: data) }
             else if asset.checksumType == "crc32c" { for byte in data { crc = crcTable[Int((crc ^ UInt32(byte)) & 0xff)] ^ (crc >> 8) } }
@@ -715,6 +787,77 @@ final class ModelLibrary: ObservableObject {
     }
 }
 
+#if os(iOS)
+extension ModelLibrary {
+    func syncDownloads(_ jobs: [BackgroundModelDownloads.Job]) {
+        let current = jobs.first
+        let next = current.flatMap { $0.neural || $0.model.isLinked ? nil : $0.model }
+        if downloading != next {
+            downloading = next
+            progress = 0
+            if let next { message = "Downloading \(next.title)…" }
+        }
+        queued = jobs.dropFirst().filter { !$0.neural && !$0.model.isLinked }.map(\.model)
+        if let job = jobs.first(where: { $0.model.isLinked }) {
+            if linkedID != job.model {
+                linkedID = job.model
+                linkedModelStatus = "Downloading model…"
+                linkedModelProgress = nil
+                importingLinkedModel = true
+            }
+        } else {
+            linkedID = nil
+            importingLinkedModel = false
+            linkedModelProgress = nil
+        }
+    }
+
+    func downloadProgress(_ job: BackgroundModelDownloads.Job, fraction: Double) {
+        if job.model.isLinked {
+            if fraction - (linkedModelProgress ?? 0) >= 0.005 { linkedModelProgress = fraction }
+        } else if fraction - progress >= 0.005 { progress = fraction }
+    }
+
+    func downloadVerifying(_ job: BackgroundModelDownloads.Job) {
+        if job.neural { return }
+        if job.model.isLinked {
+            linkedModelStatus = "Checking model compatibility…"
+            linkedModelProgress = nil
+        } else { message = "Verifying \(job.model.title)…" }
+    }
+
+    func downloadFinished(_ job: BackgroundModelDownloads.Job, error: Error?) {
+        let model = job.model
+        if job.neural {
+            if error == nil { prepareNeuralEngine(for: model) }
+            return
+        }
+        revision += 1
+        if model.isLinked {
+            let pending = linkedCompletion
+            linkedCompletion = nil
+            if let error {
+                if pending == nil && !(error is CancellationError) { report(error.localizedDescription) }
+                pending?.resume(throwing: error)
+            } else { pending?.resume(returning: model) }
+            return
+        }
+        let callbacks = requests.removeValue(forKey: model) ?? []
+        if let error {
+            if error is CancellationError {
+                if downloading == nil { message = "Download cancelled" }
+            } else {
+                issue = error.localizedDescription
+                if downloading == nil { message = error.localizedDescription }
+            }
+        } else {
+            if downloading == nil { progress = 1; message = "\(model.title) ready · offline" }
+            prepareNeuralEngine(for: model)
+        }
+        for (_, callback) in callbacks { callback(error == nil) }
+    }
+}
+#else
 private actor NeuralEngineDownloads {
     static let shared = NeuralEngineDownloads()
     private var attempted = Set<CaptionModel>()
@@ -753,6 +896,7 @@ private actor NeuralEngineDownloads {
     }
 }
 
+#endif
 extension CaptionModel {
     static var speechModels: [Self] { allCases.filter(\.isSpeechModel) }
     static var notesModels: [Self] { allCases.filter(\.isNotesAI) }

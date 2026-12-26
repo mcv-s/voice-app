@@ -18,7 +18,7 @@ struct WhatsNewView: View {
 
     private let features = [
         Feature(title: "Downloads resume automatically", detail: "If your connection drops, completed model files are kept and downloads continue when it returns. If a server cannot resume a partial file, iScribr retries that file.", symbol: "arrow.down.circle", badge: "arrow.clockwise", color: .blue, angle: -6),
-        Feature(title: "Screen stays awake", detail: "The screen stays awake while models download or wait to reconnect. Normal screen sleep returns when the download queue finishes.", symbol: "display", badge: "arrow.down", color: .green, angle: 5),
+        Feature(title: "Background downloads", detail: "Model downloads can continue while you use another app or lock your iPhone. If you force quit iScribr, reopen it to resume unfinished downloads.", symbol: "display", badge: "arrow.down", color: .green, angle: 5),
         Feature(title: "Standard iPhone audio", detail: "New recordings and live transcription use standard iPhone microphone processing, and playback uses standard media mode. Older recordings keep their original audio levels.", symbol: "waveform", badge: "speaker.wave.2.fill", color: .orange, angle: 0)
     ]
 

@@ -11,6 +11,7 @@ struct LiveAudioSlice: Sendable {
 struct MicrophoneSnapshot: Sendable {
     let level: Float
     let decibels: Float
+    let peakDecibels: Float?
     let receivedBuffers: Int
     let convertedFrames: Int
     let inputName: String
@@ -25,6 +26,7 @@ final class AudioCapture: @unchecked Sendable {
     private var readOffset = 0
     var backlog: Int { lock.withLock { samples.count - readOffset } }
     private var heldPeak: Float = 0
+    private var recordingPeak: Float = 0
     private var receivedBuffers = 0
     private var convertedFrames = 0
     private var inputName = "Microphone"
@@ -48,7 +50,7 @@ final class AudioCapture: @unchecked Sendable {
     private func reset() {
         lock.lock(); defer { lock.unlock() }
         leveler = SpeechLeveler()
-        samples = []; readOffset = 0; firstBufferedFrame = 0; lastReadFrame = 0; heldPeak = 0; receivedBuffers = 0; convertedFrames = 0; captureError = nil
+        samples = []; readOffset = 0; firstBufferedFrame = 0; lastReadFrame = 0; heldPeak = 0; recordingPeak = 0; receivedBuffers = 0; convertedFrames = 0; captureError = nil
     }
 
     func start(audioSink: (@Sendable ([Float]) -> Bool)? = nil) throws {
@@ -216,7 +218,13 @@ final class AudioCapture: @unchecked Sendable {
                 for frame in 0..<Int(buffer.frameLength) { peak = max(peak, abs(data[frame * stride + offset])) }
             }
         }
-        lock.lock(); heldPeak = muted ? 0 : max(heldPeak, peak); receivedBuffers += 1; lock.unlock()
+        lock.lock()
+        if !muted && !self.muted && !self.paused {
+            heldPeak = max(heldPeak, peak)
+            recordingPeak = max(recordingPeak, peak)
+        }
+        receivedBuffers += 1
+        lock.unlock()
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * 16000 / buffer.format.sampleRate + 32)
         guard let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else {
             lock.withLock { captureError = "Not enough memory to continue recording." }
@@ -287,7 +295,9 @@ final class AudioCapture: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         let db = max(-60, min(0, 20 * log10(max(heldPeak, 0.000001))))
         heldPeak = 0
-        return MicrophoneSnapshot(level: (db + 60) / 60, decibels: db, receivedBuffers: receivedBuffers,
+        return MicrophoneSnapshot(level: (db + 60) / 60, decibels: db,
+                                  peakDecibels: recordingPeak > 0 ? 20 * log10(recordingPeak) : nil,
+                                  receivedBuffers: receivedBuffers,
                                   convertedFrames: convertedFrames, inputName: inputName.isEmpty ? "Microphone" : inputName)
     }
 
@@ -330,7 +340,11 @@ final class AudioCapture: @unchecked Sendable {
             var output: [Float] = []
             while let block = try capture.take(final: true) { output += block }
             let rms = sqrt(output.reduce(Float(0)) { $0 + $1 * $1 } / Float(output.count))
-            guard rms > 0.02, rms < 0.09, capture.microphoneSnapshot().level == 0 else { return false }
+            let quiet = capture.microphoneSnapshot()
+            guard rms > 0.02, rms < 0.09, quiet.level == 0,
+                  let peak = quiet.peakDecibels, abs(peak + 20) < 0.2 else { return false }
+            capture.reset()
+            guard capture.microphoneSnapshot().peakDecibels == nil else { return false }
         }
         return true
     }

@@ -77,6 +77,12 @@ final class SharedTranscriptionDelegate: NSObject, UIApplicationDelegate {
         return true
     }
 
+    func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String,
+                     completionHandler: @escaping () -> Void) {
+        guard identifier == BackgroundModelDownloads.identifier else { completionHandler(); return }
+        BackgroundModelDownloads.shared.handleEvents(completion: completionHandler)
+    }
+
     private func registerShareTask(identifier: String) {
         BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: nil) { [weak self] task in
             Task { @MainActor in

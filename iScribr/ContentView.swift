@@ -50,9 +50,6 @@ struct ContentView: View {
             if requested { tab = 3; completeSetup(); store.uploads.requestUploads = false }
         }.task { await store.uploads.receiveSharedImports() }.tint(green).background(VoiceTheme.background.ignoresSafeArea())
             .toolbarBackground(VoiceTheme.background, for: .tabBar, .navigationBar)
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if performanceStrip { PerformanceMonitorView(compact: true) }
-            }
             .fullScreenCover(isPresented: Binding(get: {
                 !AppLayout.isDesktop && (!setupComplete || showsWhatsNew)
             }, set: { _ in })) {
@@ -139,7 +136,16 @@ struct ContentView: View {
 
     private func page(notes: Bool) -> some View {
         NavigationStack(path: notes ? $path : $captionPath) {
-            Group { if notes { notesList } else { CaptionsPanel(saveAudio: true) } }.background(VoiceTheme.background)
+            Group {
+                if notes {
+                    notesList
+                } else {
+                    CaptionsPanel(saveAudio: true)
+                        .safeAreaInset(edge: .top, spacing: 0) {
+                            if performanceStrip && tab == 0 { PerformanceMonitorView(compact: true) }
+                        }
+                }
+            }.background(VoiceTheme.background)
                 .navigationTitle(notes ? "Recordings" : "Record").navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     if notes {
@@ -154,7 +160,13 @@ struct ContentView: View {
                         }
                     }
                     if !notes {
-                        ToolbarItem(placement: .navigationBarLeading) { NavigationLink { AppearancePage() } label: { Image(systemName: "paintbrush") }.accessibilityLabel("Appearance") }
+                        ToolbarItemGroup(placement: .navigationBarLeading) {
+                            NavigationLink { AppearancePage() } label: { Image(systemName: "paintbrush") }
+                                .accessibilityLabel("Appearance")
+                            Toggle(isOn: $performanceStrip) {
+                                Label("Live performance bar", systemImage: "gauge.with.dots.needle.50percent")
+                            }.toggleStyle(.button)
+                        }
                         listeningToolbar
                     }
                     if !notes && (!store.text.isEmpty || store.activeRecordingID != nil) {

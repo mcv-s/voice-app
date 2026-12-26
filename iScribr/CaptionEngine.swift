@@ -38,7 +38,7 @@ actor CaptionEngine {
             unified = try await UnifiedStream(model: model)
         } else if model.isLive {
             let engine = StreamingRecognizer(); sherpa = engine
-            try await engine.start(model: model)
+            try await engine.start(model: model, live: incremental)
         } else {
             let engine = BufferedCaptionRecognizer(model: model)
             try await engine.prepare()

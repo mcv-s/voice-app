@@ -20,7 +20,7 @@ final class PerformanceTrace: @unchecked Sendable {
         var backlog = 0
         var peakQueue = 0
         var microphone = "—"
-        var level: Float?
+        var peakInput: Float?
         var correction = "Off"
         var recovery = "—"
         var startup: Double?
@@ -47,12 +47,16 @@ final class PerformanceTrace: @unchecked Sendable {
         case .crisp: label = "CrispASR"
         }
         let initial = plan ?? RuntimeSelection.local(runtime, work: .live)
+        // Moonshine 0.1.6 embeds a CPU-only ORT on iOS, separate from Sherpa.
+        let cpuOnlyMoonshine = model.spec?.family == "moonshine"
         lock.withLock {
             if activity == "Live" { state = Snapshot(); state.liveModel = title }
             state.activity = activity
             state.model = title
             state.engine = label
-            state.route = runtime == .coreML && plan == nil ? "Loading encoder" : Self.describe(initial)
+            if cpuOnlyMoonshine { state.route = "CPU · Moonshine" }
+            else if runtime == .coreML && plan == nil { state.route = "Loading encoder" }
+            else { state.route = Self.describe(initial) }
             state.active = true
             state.fallback = false
             if activity == "Live" { state.liveRoute = state.route }
@@ -66,9 +70,9 @@ final class PerformanceTrace: @unchecked Sendable {
     }
     func observe(_ health: CaptureHealth) { lock.withLock { state.live = health } }
     func recovery(_ value: String) { lock.withLock { state.recovery = value } }
-    func meter(_ level: Float, backlog: Int, microphone: String) {
+    func meter(_ peakInput: Float?, backlog: Int, microphone: String) {
         lock.withLock {
-            state.level = level
+            state.peakInput = peakInput
             state.backlog = backlog
             state.peakQueue = max(state.peakQueue, backlog)
             state.microphone = microphone
@@ -88,7 +92,9 @@ final class PerformanceTrace: @unchecked Sendable {
     func route(_ plan: ExecutionPlan, fallback: Bool = false) {
         guard !Self.secondary, RuntimeSelection.calibration == nil else { return }
         lock.withLock {
-            state.route = Self.describe(plan)
+            if state.activity == "Live" && plan.device == .coreMLProvider {
+                state.route = "ONNX · CPU + Neural Engine"
+            } else { state.route = Self.describe(plan) }
             state.fallback = state.fallback || fallback
             if state.activity == "Live" { state.liveRoute = state.route }
         }
@@ -189,7 +195,7 @@ private final class PerformanceSampler: NSObject, ObservableObject {
             Row("Calibration", InferenceCalibration.shared.running ? "Running" : "Idle"),
             Row("Recording model", s.liveModel), Row("Recording configuration", s.liveRoute),
             Row("Start to capture", s.startup.map { String(format: "%.2f s", $0) } ?? "—"),
-            Row("Microphone", s.microphone), Row("Peak input", s.level.map { String(format: "%.0f dBFS", $0) } ?? "—"),
+            Row("Microphone", s.microphone), Row("Peak input", s.peakInput.map { String(format: "%.0f dBFS", $0) } ?? "—"),
             Row("Decoder speed", live.throughput.map { String(format: "%.2f×", $0) } ?? "—"),
             Row("Audio backlog", duration(s.backlog)), Row("Peak backlog", duration(max(s.peakQueue, live.peak))),
             Row("Skipped audio", duration(live.skipped)), Row("Gap / resume restarts", String(live.restarts)),
@@ -229,7 +235,7 @@ struct PerformanceMonitorView: View {
             } else {
                 Form {
                     Section {
-                        Toggle("Show live performance bar", isOn: $showStrip)
+                        Toggle("Show performance bar on Record", isOn: $showStrip)
                         Button(copied ? "Report copied" : "Copy performance report") {
                             UIPasteboard.general.string = sampler.report
                             copied = true

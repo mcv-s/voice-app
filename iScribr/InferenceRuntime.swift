@@ -208,9 +208,9 @@ actor InferenceCoordinator {
         let id = key(model, h)
         if rejected.contains(id), RuntimeSelection.mode == .automatic { return plans[0].cpuFallback }
         loadProfiles()
-        if RuntimeSelection.mode == .automatic, !h.constrained, h.active,
-           let chosen = profiles?[id]?.winner(among: plans, sustained: duration >= 60) { return chosen }
-        return plans[0]
+        guard RuntimeSelection.mode == .automatic, !permitted.constrained, permitted.active else { return plans[0] }
+        if let chosen = profiles?[id]?.winner(among: plans, sustained: duration >= 60) { return chosen }
+        return InferencePolicy.initialFilePlan(plans, on: permitted)
     }
 
     func prefersSerial(_ model: CaptionModel, on h: ResourceSnapshot, duration: Double) -> Bool {
