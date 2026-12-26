@@ -76,7 +76,7 @@ struct FileTranscription {
 
 @main
 struct AdaptiveTests {
-    static func testEncoderLoad() async throws {
+    @MainActor static func testEncoderLoad() async throws {
         enum LoadFailure: Error { case invalid }
         let stalled = StalledDecode()
         let slow = EncoderLoad { await stalled.wait(); return 42 }
@@ -105,7 +105,9 @@ struct AdaptiveTests {
         precondition(sequential.usedCPU && sequential.value == 31)
 
         let held = StalledDecode()
-        let limited = EncoderLoad { await held.wait(); return 1 }
+        let requests = PendingEncoderLoads<Int>()
+        let url = URL(fileURLWithPath: "/fixture/Encoder.mlmodelc")
+        let limited = requests.start(url: url, configuration: 2) { await held.wait(); return 1 }
         let waiter = Task { try await limited.firstReady(after: 0) { nil } }
         while !(await held.isBlocked()) { try await Task.sleep(nanoseconds: 1_000_000) }
         waiter.cancel()
@@ -113,7 +115,23 @@ struct AdaptiveTests {
             _ = try await waiter.value
             preconditionFailure("Cancelled preparation must not wait for Core ML")
         } catch is CancellationError {}
+        for _ in 0..<3 {
+            let retry = requests.start(url: url, configuration: 2) { fatalError("Duplicate encoder load") }
+            precondition(retry === limited)
+        }
+        let different = requests.start(url: url, configuration: 0) { 2 }
+        precondition(different !== limited)
         await held.release()
+        let completed = try await limited.firstReady { nil }
+        precondition(completed.value == 1)
+        let fresh = requests.start(url: url, configuration: 2) { 3 }
+        precondition(fresh !== limited)
+        var phone = ResourceSnapshot(cores: 6, desktop: false, active: true, metal: true, neural: true,
+                                     availableBytes: 2_000_000_000)
+        precondition(!InferencePolicy.allowsParallelEncoderLoad(on: phone, physicalMemory: 4_294_967_296))
+        precondition(InferencePolicy.allowsParallelEncoderLoad(on: phone, physicalMemory: 6_000_000_000))
+        phone.availableBytes = 950_000_000
+        precondition(!InferencePolicy.allowsParallelEncoderLoad(on: phone, physicalMemory: 6_000_000_000))
 
         // The reported 35-second cold start must not discard any early frames.
         let rate = LiveBuffer.rate

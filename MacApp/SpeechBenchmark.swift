@@ -34,8 +34,8 @@ enum SpeechBenchmark {
 
     // Run in the isolated QA app, with the same task-local signal as a live recording.
     // The watchdog must be independent of the actor blocked inside Core ML.
-    private static func testLiveLoad(_ model: CaptionModel, clip: URL, restart: Bool) async throws -> [String: Any] {
-        let trial = restart ? "live_restart" : "live_cold"
+    private static func testLiveLoad(_ model: CaptionModel, clip: URL, attempt: Int) async throws -> [String: Any] {
+        let trial = attempt == 1 ? "live_cold" : "live_start_\(attempt)"
         let label = "\(model.rawValue) \(trial)"
         let process = ProcessInfo.processInfo
         let file = try AVAudioFile(forReading: clip)
@@ -53,7 +53,7 @@ enum SpeechBenchmark {
         let start = process.systemUptime
         print(label, "loading live encoder")
         fflush(stdout)
-        if restart { await NativeTransducer.prepareSelection(model) }
+        if attempt == 1 { await NativeTransducer.prepareSelection(model) }
         return try await CaptureHealth.$windowEvent.withValue({ _ in }) {
             try await engine.start(model: model, incremental: true)
             let startup = process.systemUptime - start
@@ -78,7 +78,10 @@ enum SpeechBenchmark {
             await engine.cancel()
             let error = wordError(lines.map(\.text).joined(separator: " "), repeats: 1)
             let ok = (firstAudio ?? .infinity) <= 6.1 && (firstText ?? .infinity) < 30 && error < 0.35
+            var usage = rusage()
+            getrusage(RUSAGE_SELF, &usage)
             return ["model": model.rawValue, "trial": trial, "startup": startup,
+                    "process_peak_bytes": usage.ru_maxrss,
                     "first_text": firstText ?? -1, "audio_at_first_text": firstAudio ?? -1,
                     "elapsed": process.systemUptime - start, "word_error_rate": error, "pass": ok]
         }
@@ -99,8 +102,8 @@ enum SpeechBenchmark {
                     throw CaptionError.message("Missing benchmark weights for \(id)")
                 }
                 if model.usesSeparateEncoder {
-                    for restart in [false, true] {
-                        let record = try await testLiveLoad(model, clip: root.appendingPathComponent("clip-1.wav"), restart: restart)
+                    for attempt in 1...4 {
+                        let record = try await testLiveLoad(model, clip: root.appendingPathComponent("clip-1.wav"), attempt: attempt)
                         records.append(record)
                         if record["pass"] as? Bool != true { passed = false }
                     }

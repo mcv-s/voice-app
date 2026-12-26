@@ -453,8 +453,10 @@ final class NativeTransducer {
         return config
     }
 
-    private static func startLoad(url: URL, phonon: Bool, units: MLComputeUnits) -> EncoderLoad<MLModel> {
-        EncoderLoad {
+    @MainActor private static let pendingLoads = PendingEncoderLoads<MLModel>()
+
+    @MainActor private static func startLoad(url: URL, phonon: Bool, units: MLComputeUnits) -> EncoderLoad<MLModel> {
+        pendingLoads.start(url: url, configuration: Int(units.rawValue)) {
             let config = try configuration(phonon: phonon, units: units)
             return try await MLModel.load(contentsOf: url, configuration: config)
         }
@@ -466,8 +468,9 @@ final class NativeTransducer {
         let prefetched = await Self.takeSelection(encoderURL)
         try Task.checkCancellation()
         let accelerated = requested == .cpuAndNeuralEngine
-        let load = (accelerated ? prefetched : nil) ??
-            Self.startLoad(url: encoderURL, phonon: phonon, units: requested)
+        let load: EncoderLoad<MLModel>
+        if accelerated, let prefetched { load = prefetched }
+        else { load = await Self.startLoad(url: encoderURL, phonon: phonon, units: requested) }
         #if os(iOS)
         if CaptureHealth.windowEvent != nil { PerformanceTrace.shared.encoder(requested, fallback: false) }
         #endif
@@ -475,7 +478,8 @@ final class NativeTransducer {
             guard accelerated else { return nil }
             let hardware = await HardwareMonitor.snapshot()
             // Avoid concurrent model allocation on memory-constrained phones.
-            if load.outcome == nil && (hardware.memoryPressure || (hardware.availableBytes ?? .max) < 1_600_000_000) {
+            if load.outcome == nil && !InferencePolicy.allowsParallelEncoderLoad(
+                on: hardware, physicalMemory: ProcessInfo.processInfo.physicalMemory) {
                 return nil
             }
             guard !Task.isCancelled else { return nil }
@@ -483,7 +487,7 @@ final class NativeTransducer {
             #if os(iOS)
             if CaptureHealth.windowEvent != nil { PerformanceTrace.shared.preparingCPUBackup() }
             #endif
-            return Self.startLoad(url: self.encoderURL, phonon: self.phonon, units: .cpuOnly)
+            return await Self.startLoad(url: self.encoderURL, phonon: self.phonon, units: .cpuOnly)
         }
         try Task.checkCancellation()
         encoder = loaded.value

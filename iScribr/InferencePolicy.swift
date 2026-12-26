@@ -46,6 +46,7 @@ final class EncoderLoad<Value>: @unchecked Sendable {
     }
 
     deinit { work?.cancel() }
+    fileprivate func waitForCompletion() async { await work?.value }
 
     var outcome: Result<Value, Error>? { lock.withLock { result } }
 
@@ -77,6 +78,30 @@ final class EncoderLoad<Value>: @unchecked Sendable {
             if case .success(let value) = backup?.outcome { return (value, true) }
             try await Task.sleep(nanoseconds: 50_000_000)
         }
+    }
+}
+
+/// Keep unfinished Core ML work alive across Stop/Record. A new recording
+/// joins the same load, but completed models stay owned by their recording.
+@MainActor
+final class PendingEncoderLoads<Value> {
+    private struct Key: Hashable {
+        let url: URL
+        let configuration: Int
+    }
+    private var pending: [Key: EncoderLoad<Value>] = [:]
+
+    func start(url: URL, configuration: Int,
+               load: @escaping @Sendable () async throws -> Value) -> EncoderLoad<Value> {
+        let key = Key(url: url, configuration: configuration)
+        if let current = pending[key], current.outcome == nil { return current }
+        let request = EncoderLoad(load: load)
+        pending[key] = request
+        Task {
+            await request.waitForCompletion()
+            if pending[key] === request { pending[key] = nil }
+        }
+        return request
     }
 }
 
@@ -157,6 +182,12 @@ enum InferencePolicy {
         let cpu = candidates(.sherpa, work: .live, on: h, mode: mode)[0]
         guard verified, mode == .automatic, h.active, h.neural, !h.desktop, !h.constrained else { return cpu }
         return ExecutionPlan(device: .coreMLProvider, threads: cpu.threads)
+    }
+
+    static func allowsParallelEncoderLoad(on hardware: ResourceSnapshot, physicalMemory: UInt64) -> Bool {
+        // Leave room for Core ML compilation and the first prediction on older phones.
+        !hardware.constrained && (hardware.desktop || physicalMemory > 4 * 1024 * 1024 * 1024) &&
+            (hardware.availableBytes ?? .max) >= 1_600_000_000
     }
 
     static func admits(bytes: Int64, available: UInt64?) -> Bool {
