@@ -124,7 +124,10 @@ actor OfflineRecognizer {
         if model.spec?.family == "waveformCTC" {
             if waveform == nil { waveform = try WaveformRecognizer(model) }
         } else if model.usesCoreMLTransducer {
-            _ = try await nativeEngine(for: model)
+            let engine = try await nativeEngine(for: model)
+            if model.usesSeparateEncoder, CaptureHealth.windowEvent != nil {
+                try await engine.prepareLiveEncoder()
+            }
         } else if model.spec?.family == "whisper" {
             let whisper = TranscriptRefiner()
             try await whisper.prepareRefinement(model: ModelCatalog.file(model, role: "model"))
@@ -338,6 +341,8 @@ final class NativeTransducer {
     private let decoder: RnntDecoder
     private let preprocessor: MLModel?
     private let phonon: Bool
+    private var pendingAccelerator: EncoderLoad<MLModel>?
+    private var liveCapture = false
     private let encoderURL: URL
     private var encoder: MLModel?
     private var units: MLComputeUnits?
@@ -356,7 +361,7 @@ final class NativeTransducer {
         self.streaming = streaming
         let name = streaming ? "nemotron_unified_encoder_streaming_70_2_5_int8" : "nemotron_unified_encoder_int8"
         phonon = model == .phonon2
-        let separate = model == .phonon2 || model == .ribbon1
+        let separate = model.usesSeparateEncoder
         let encoderName = separate ? "Encoder" : (tdt ? "MelEncoder" : name)
         encoderURL = root.appendingPathComponent(encoderName + ".mlmodelc")
         let config = MLModelConfiguration()
@@ -411,21 +416,95 @@ final class NativeTransducer {
         return try MLDictionaryFeatureProvider(dictionary: ["mel": mel, "mel_length": scalar(n), "prompt_id": scalar(127)])
     }
 
+    // Preload the selected encoder only. A recording takes ownership and
+    // the prefetch expires when the user stays in Settings.
+    @MainActor private static var selection: (url: URL, load: EncoderLoad<MLModel>)?
+
+    @MainActor static func prepareSelection(_ model: CaptionModel?) {
+        guard let model, model.usesSeparateEncoder, HardwareMonitor.neural,
+              !WorkloadBudget.constrained, ModelCatalog.installed(model) else {
+            selection = nil
+            return
+        }
+        let url = ModelCatalog.directory(model).appendingPathComponent("Encoder.mlmodelc")
+        guard selection?.url != url else { return }
+        let load = startLoad(url: url, phonon: model == .phonon2, units: .cpuAndNeuralEngine)
+        selection = (url, load)
+        Task { @MainActor [weak load] in
+            try? await Task.sleep(nanoseconds: 120_000_000_000)
+            if let load, selection?.load === load { selection = nil }
+        }
+    }
+
+    @MainActor private static func takeSelection(_ url: URL) -> EncoderLoad<MLModel>? {
+        guard selection?.url == url else { return nil }
+        defer { selection = nil }
+        return selection?.load
+    }
+
+    private static func configuration(phonon: Bool, units: MLComputeUnits) throws -> MLModelConfiguration {
+        let config = MLModelConfiguration()
+        config.computeUnits = units
+        if phonon {
+            guard #available(iOS 18, macOS 15, *) else { throw CaptionError.message("Phonon-2 requires iOS 18 or macOS 15.") }
+            // Match the preprocessor's padded 1 x 128 x 1501 tensor.
+            config.functionName = "enc_15000ms"
+        }
+        return config
+    }
+
+    private static func startLoad(url: URL, phonon: Bool, units: MLComputeUnits) -> EncoderLoad<MLModel> {
+        EncoderLoad {
+            let config = try configuration(phonon: phonon, units: units)
+            return try await MLModel.load(contentsOf: url, configuration: config)
+        }
+    }
+
+    func prepareLiveEncoder() async throws {
+        liveCapture = true
+        let requested = await RuntimeSelection.coreML(.live)
+        let prefetched = await Self.takeSelection(encoderURL)
+        try Task.checkCancellation()
+        let accelerated = requested == .cpuAndNeuralEngine
+        let load = (accelerated ? prefetched : nil) ??
+            Self.startLoad(url: encoderURL, phonon: phonon, units: requested)
+        #if os(iOS)
+        if CaptureHealth.windowEvent != nil { PerformanceTrace.shared.encoder(requested, fallback: false) }
+        #endif
+        let loaded = try await load.firstReady {
+            guard accelerated else { return nil }
+            let hardware = await HardwareMonitor.snapshot()
+            // Avoid concurrent model allocation on memory-constrained phones.
+            if load.outcome == nil && (hardware.memoryPressure || (hardware.availableBytes ?? .max) < 1_600_000_000) {
+                return nil
+            }
+            guard !Task.isCancelled else { return nil }
+            if case .success = load.outcome { return nil }
+            #if os(iOS)
+            if CaptureHealth.windowEvent != nil { PerformanceTrace.shared.preparingCPUBackup() }
+            #endif
+            return Self.startLoad(url: self.encoderURL, phonon: self.phonon, units: .cpuOnly)
+        }
+        try Task.checkCancellation()
+        encoder = loaded.value
+        units = loaded.usedCPU ? .cpuOnly : requested
+        if loaded.usedCPU { pendingAccelerator = load }
+        #if os(iOS)
+        if CaptureHealth.windowEvent != nil, let units {
+            PerformanceTrace.shared.encoder(units, fallback: loaded.usedCPU)
+        }
+        #endif
+    }
+
     private func predict(_ input: MLFeatureProvider, units requested: MLComputeUnits) throws -> MLFeatureProvider {
         if encoder == nil || units != requested {
-            let config = MLModelConfiguration()
-            config.computeUnits = requested
+            let config = try Self.configuration(phonon: phonon, units: requested)
             encoder = nil
-            if phonon {
-                guard #available(iOS 18, macOS 15, *) else { throw CaptionError.message("Phonon-2 requires iOS 18 or macOS 15.") }
-                // The preprocessor returns a padded 1 x 128 x 1501 mel tensor.
-                config.functionName = "enc_15000ms"
-            }
             encoder = try MLModel(contentsOf: encoderURL, configuration: config)
             units = requested
         }
         #if os(iOS)
-        PerformanceTrace.shared.encoder(requested, fallback: rejected)
+        PerformanceTrace.shared.encoder(requested, fallback: rejected || pendingAccelerator != nil)
         #endif
         guard let encoder else { throw CaptionError.message("The speech encoder is unavailable.") }
         return try encoder.prediction(from: input)
@@ -437,7 +516,22 @@ final class NativeTransducer {
             throw CaptionError.message("Speech window exceeds encoder capacity.")
         }
         try Task.checkCancellation()
-        let requested = rejected ? MLComputeUnits.cpuOnly : await RuntimeSelection.coreML(streaming ? .live : .file)
+        var requested = rejected ? MLComputeUnits.cpuOnly : await RuntimeSelection.coreML(streaming || liveCapture ? .live : .file)
+        if let load = pendingAccelerator, requested == .cpuAndNeuralEngine {
+            switch load.outcome {
+            case .success(let ready):
+                encoder = ready
+                units = requested
+                pendingAccelerator = nil
+            case .failure:
+                pendingAccelerator = nil
+                rejected = true
+                requested = .cpuOnly
+            case nil:
+                requested = .cpuOnly
+            }
+        }
+        try Task.checkCancellation()
         let inputs = try input(samples)
         let output: MLFeatureProvider
         do { output = try predict(inputs, units: requested) }

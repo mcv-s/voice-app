@@ -28,6 +28,58 @@ struct ExecutionPlan: Equatable, Codable, Sendable {
     var cpuFallback: Self { Self(device: .cpu, threads: max(1, min(2, threads))) }
 }
 
+/// A Core ML load can outlive the caller, even after cancellation. Publish
+/// one immutable result without making the audio task join a slow compiler.
+final class EncoderLoad<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: Result<Value, Error>?
+    private var work: Task<Void, Never>?
+
+    init(load: @escaping @Sendable () async throws -> Value) {
+        work = Task.detached(priority: .userInitiated) { [weak self] in
+            let outcome: Result<Value, Error>
+            do { outcome = .success(try await load()) }
+            catch { outcome = .failure(error) }
+            guard let self else { return }
+            self.lock.withLock { self.result = outcome }
+        }
+    }
+
+    deinit { work?.cancel() }
+
+    var outcome: Result<Value, Error>? { lock.withLock { result } }
+
+    /// Only load a second copy when there is memory for both. If the CPU
+    /// wins, the recording can adopt the accelerator at a window boundary.
+    func firstReady(after delay: TimeInterval = 3,
+                    fallback: () async -> EncoderLoad<Value>?) async throws -> (value: Value, usedCPU: Bool) {
+        let start = ProcessInfo.processInfo.systemUptime
+        var backup: EncoderLoad<Value>?
+        var checkedHeadroom = false
+        while true {
+            try Task.checkCancellation()
+            switch outcome {
+            case .success(let value): return (value, false)
+            case .failure(let error):
+                // Once the failed load has released its resources, a sequential
+                // retry may be possible even if two loads did not fit together.
+                if backup == nil {
+                    guard let retry = await fallback() else { throw error }
+                    backup = retry
+                }
+                if case .failure(let failure) = backup?.outcome { throw failure }
+            case nil:
+                if !checkedHeadroom && ProcessInfo.processInfo.systemUptime - start >= delay {
+                    checkedHeadroom = true
+                    backup = await fallback()
+                }
+            }
+            if case .success(let value) = backup?.outcome { return (value, true) }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+    }
+}
+
 /// Selection depends on capabilities and task semantics. No model names, chip
 /// generations or changes to model weights, search width or subtitle alignment.
 enum InferencePolicy {

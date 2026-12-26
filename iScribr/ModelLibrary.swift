@@ -157,6 +157,7 @@ struct CaptionModel: RawRepresentable, CaseIterable, Identifiable, Codable, Hash
         guard isSupported, !isLinked, let family = spec?.family else { return false }
         return ["waveformCTC", "whisper", "offlineTransducer", "zipformerOffline", "tdtCoreML", "unifiedCoreML", "offlineCTC"].contains(family)
     }
+    var usesSeparateEncoder: Bool { self == .phonon2 || self == .ribbon1 }
     var usesCoreMLTransducer: Bool { spec?.family == "tdtCoreML" || spec?.family == "unifiedCoreML" }
     var title: String { self == .zipformer ? "Zipformer · original" : self == .apple ? "Apple Speech" : spec?.title ?? rawValue }
     var details: String { self == .apple ? "On-device only. Requires Apple's installed English language resources." : spec?.detail ?? "" }

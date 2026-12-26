@@ -293,7 +293,7 @@ final class VoiceStore: ObservableObject {
             }
         }
         let recognizer = CaptionEngine()
-        let deferred = sessionModel.spec?.family == "crispasr"
+        let deferred = sessionModel.usesSeparateEncoder || sessionModel.spec?.family == "crispasr"
         var prepare: (@Sendable () async throws -> Void)?
         var pendingID: UUID?
         do {
@@ -319,7 +319,7 @@ final class VoiceStore: ObservableObject {
             let destination = RecordingCheckpoint.stagedAudio(in: Self.directory, named: name)
             try await refinementAudio.start(at: destination)
             paused = false; muted = false; syncAudioControls()
-            try audio.start(audioSink: { [refinementAudio] samples in refinementAudio.enqueue(samples) })
+            try audio.start(keepStartupAudio: sessionModel.usesSeparateEncoder, audioSink: { [refinementAudio] samples in refinementAudio.enqueue(samples) })
             let captureDelay = ProcessInfo.processInfo.systemUptime - requestedAt
             activeRecordingID = id
             recordings.insert(item, at: 0)
@@ -346,7 +346,8 @@ final class VoiceStore: ObservableObject {
             recordingMeter.update(level: 0, elapsed: 0, hint: "Speak or tap your microphone to test it.")
             text = ""; elapsed = 0; started = Date(); recording = true
             DisplaySleep.prevent(.recording, while: true)
-            status = deferred ? "Recording · Loading captions…" : "Listening"
+            status = sessionModel.usesSeparateEncoder ? "Recording · Preparing speech encoder…" :
+                (deferred ? "Recording · Loading captions…" : "Listening")
             loop = Task { [weak self] in await self?.process(session, recognizer: recognizer) }
             await liveActivity.start(id: id)
             guard recording else { return }
@@ -662,6 +663,8 @@ final class VoiceStore: ObservableObject {
 
     func selectRecordingModel(_ model: CaptionModel) {
         guard model.isSpeechModel, model.isSupported, ModelCatalog.installed(model) else { return }
+        let canPrepare = !recording && !busy && pendingLiveDecode == nil && uploads.activeModel == nil && refiningID == nil
+        NativeTransducer.prepareSelection(canPrepare ? model : nil)
         selectedModel = model
         models.prepareNeuralEngine(for: model)
         models.notice(recording || busy ? "Model selected. This choice applies to the next recording." : "Model is selected.")
@@ -964,6 +967,7 @@ final class VoiceStore: ObservableObject {
         notesAITask?.cancel(); refinementTask?.cancel()
         await notesAITask?.value; await refinementTask?.value
         guard models.downloading == nil, !models.importingLinkedModel else { error = "Cancel the model download before resetting."; return false }
+        NativeTransducer.prepareSelection(nil)
         await uploads.reset()
         await InferenceCalibration.shared.drain()
         do {

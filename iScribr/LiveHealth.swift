@@ -5,8 +5,17 @@ enum LiveBuffer {
     static let slice = rate / 10
     static let capacity = 12 * rate
 
-    static func discard(_ unread: Int) -> Int {
-        unread > capacity ? unread - capacity / 2 : 0
+    // First-time Core ML specialization may take a minute. Retain up to
+    // two minutes of 16 kHz mono Float audio (7.68 MB) until caught up.
+    static let startupCapacity = 120 * rate
+
+    static func discard(_ unread: Int, limit: Int = capacity) -> Int {
+        unread > limit ? unread - limit / 2 : 0
+    }
+
+    static func caughtUp(consumed: Int, unread: Int) -> Bool {
+        // A buffered recognizer takes its first window at six seconds.
+        consumed > 6 * rate && unread <= rate
     }
 }
 

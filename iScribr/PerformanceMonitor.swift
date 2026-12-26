@@ -105,6 +105,13 @@ final class PerformanceTrace: @unchecked Sendable {
             if state.activity == "Live" { state.liveRoute = state.route }
         }
     }
+    func preparingCPUBackup() {
+        lock.withLock {
+            guard state.active && state.activity == "Live" else { return }
+            state.route = "Neural Engine or CPU"
+            state.liveRoute = state.route
+        }
+    }
     func encoder(_ units: MLComputeUnits, fallback: Bool) {
         let device: ExecutionDevice
         switch units {
@@ -192,8 +199,10 @@ private final class PerformanceSampler: NSObject, ObservableObject {
         let live = s.live
         func seconds(_ value: Double) -> String { String(format: "%.2f s", max(0, value)) }
         let decoder: String
-        if let start = live.loadingSince { decoder = "Loading · " + seconds(p.systemUptime - start) }
-        else if let start = live.decodingSince { decoder = "Decoding · " + seconds(p.systemUptime - start) }
+        if let start = live.loadingSince {
+            let phase = s.engine == "Core ML" ? "Preparing encoder" : "Loading"
+            decoder = phase + " · " + seconds(p.systemUptime - start)
+        } else if let start = live.decodingSince { decoder = "Decoding · " + seconds(p.systemUptime - start) }
         else if live.incomplete > 0 { decoder = "Stopped · " + duration(live.incomplete) + " unfinished" }
         else if !s.active || s.activity != "Live" { decoder = "Idle" }
         else if live.buffered { decoder = "Buffering · " + duration(live.bufferedFrames) }

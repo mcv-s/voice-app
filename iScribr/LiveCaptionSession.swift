@@ -79,7 +79,7 @@ actor LiveCaptionSession {
         if prepare != nil { scheduleDeadline() }
     }
 
-    // CrispASR has no interruptible session call. Give a normal final window
+    // Native model loading and decoding can block. Give a normal final window
     // time to finish, then save the audio and mark the unfinished interval.
     private func scheduleDeadline() {
         guard completion != nil, deadline == nil else { return }

@@ -36,6 +36,7 @@ final class AudioCapture: @unchecked Sendable {
     private var captureError: String?
     private var tapped = false
     private var skippedFrames = 0
+    private var bufferLimit = LiveBuffer.capacity
     private var peakBacklog = 0
     private var firstBufferedFrame = 0
     private var lastReadFrame = 0
@@ -58,8 +59,11 @@ final class AudioCapture: @unchecked Sendable {
         samples = []; readOffset = 0; firstBufferedFrame = 0; lastReadFrame = 0; heldPeak = 0; recordingPeak = 0; receivedBuffers = 0; convertedFrames = 0; captureError = nil
     }
 
-    func start(audioSink: (@Sendable ([Float]) -> Bool)? = nil) throws {
-        lock.withLock { self.audioSink = audioSink }
+    func start(keepStartupAudio: Bool = false, audioSink: (@Sendable ([Float]) -> Bool)? = nil) throws {
+        lock.withLock {
+            self.audioSink = audioSink
+            bufferLimit = keepStartupAudio ? LiveBuffer.startupCapacity : LiveBuffer.capacity
+        }
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--microphone-fixture") {
             let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("streaming-fixture.wav")
@@ -253,8 +257,8 @@ final class AudioCapture: @unchecked Sendable {
         convertedFrames += values.count
         samples.append(contentsOf: values)
         let unread = samples.count - readOffset
-        peakBacklog = max(peakBacklog, min(unread, LiveBuffer.capacity))
-        let discard = LiveBuffer.discard(unread)
+        peakBacklog = max(peakBacklog, min(unread, bufferLimit))
+        let discard = LiveBuffer.discard(unread, limit: bufferLimit)
         if discard > 0 {
             skippedFrames += discard
             readOffset += discard; firstBufferedFrame += discard
@@ -271,6 +275,9 @@ final class AudioCapture: @unchecked Sendable {
         let start = firstBufferedFrame
         let result = LiveAudioSlice(samples: Array(samples[readOffset..<(readOffset + count)]), startFrame: start, skippedFrames: max(0, start - lastReadFrame), restartStream: restartRequested)
         readOffset += count; firstBufferedFrame += count; lastReadFrame = firstBufferedFrame; restartRequested = false
+        if bufferLimit != LiveBuffer.capacity && LiveBuffer.caughtUp(consumed: lastReadFrame, unread: unread - count) {
+            bufferLimit = LiveBuffer.capacity
+        }
         compactSamples()
         let mode = profile
         lock.unlock()

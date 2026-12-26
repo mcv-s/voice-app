@@ -76,6 +76,55 @@ struct FileTranscription {
 
 @main
 struct AdaptiveTests {
+    static func testEncoderLoad() async throws {
+        enum LoadFailure: Error { case invalid }
+        let stalled = StalledDecode()
+        let slow = EncoderLoad { await stalled.wait(); return 42 }
+        while !(await stalled.isBlocked()) { try await Task.sleep(nanoseconds: 1_000_000) }
+        let cpu = try await slow.firstReady(after: 0) { EncoderLoad { 17 } }
+        precondition(cpu.usedCPU && cpu.value == 17)
+        await stalled.release()
+        let ready = try await slow.firstReady { fatalError("Warm encoder must not load another copy") }
+        precondition(!ready.usedCPU && ready.value == 42)
+
+        let failed = EncoderLoad<Int> { throw LoadFailure.invalid }
+        let recovered = try await failed.firstReady { EncoderLoad { 21 } }
+        precondition(recovered.usedCPU && recovered.value == 21)
+        do {
+            _ = try await failed.firstReady { EncoderLoad { throw LoadFailure.invalid } }
+            preconditionFailure("Expected load error")
+        } catch LoadFailure.invalid {}
+
+        let late = StalledDecode()
+        let delayedFailure = EncoderLoad<Int> { await late.wait(); throw LoadFailure.invalid }
+        while !(await late.isBlocked()) { try await Task.sleep(nanoseconds: 1_000_000) }
+        let sequential = try await delayedFailure.firstReady(after: 0) {
+            if delayedFailure.outcome == nil { await late.release(); return nil }
+            return EncoderLoad { 31 }
+        }
+        precondition(sequential.usedCPU && sequential.value == 31)
+
+        let held = StalledDecode()
+        let limited = EncoderLoad { await held.wait(); return 1 }
+        let waiter = Task { try await limited.firstReady(after: 0) { nil } }
+        while !(await held.isBlocked()) { try await Task.sleep(nanoseconds: 1_000_000) }
+        waiter.cancel()
+        do {
+            _ = try await waiter.value
+            preconditionFailure("Cancelled preparation must not wait for Core ML")
+        } catch is CancellationError {}
+        await held.release()
+
+        // The reported 35-second cold start must not discard any early frames.
+        let rate = LiveBuffer.rate
+        precondition(LiveBuffer.discard(35 * rate, limit: LiveBuffer.startupCapacity) == 0)
+        precondition(LiveBuffer.discard(121 * rate, limit: LiveBuffer.startupCapacity) == 61 * rate)
+        precondition(!LiveBuffer.caughtUp(consumed: 6 * rate, unread: 0))
+        precondition(!LiveBuffer.caughtUp(consumed: 12 * rate, unread: 23 * rate))
+        precondition(LiveBuffer.caughtUp(consumed: 35 * rate, unread: 0))
+        print("PASS slow encoder fallback, warm reuse, load errors, cancellation and bounded startup queue")
+    }
+
     static func testBufferedStop(writer: RecordingCheckpoint) async throws {
         var health = CaptureHealth()
         health.buffered = true
@@ -123,6 +172,7 @@ struct AdaptiveTests {
     }
 
     @MainActor static func main() async throws {
+        try await testEncoderLoad()
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
